@@ -10,8 +10,7 @@ labels: Bug
 **Before submitting, please confirm you have checked the following:**
 
 - [ ] **1. Web Management:** I confirm that the Web management interface is enabled on the router.
-- [ ] **2. Port Forwarding:** I have configured Port Forwarding properly (e.g., Ext: `100` -> Int: `79`).
-- [ ] **3. Firewall Rules:** I have configured Firewall rules to allow Home Assistant IP and deny others.
+- [ ] **2. Connection:** Host is the router's LAN address (or its KeenDNS name) and Port is its web port (80, or 443 with SSL for KeenDNS). I do not use the old 100 → 79 forwarding rule.
 
 ---
 
