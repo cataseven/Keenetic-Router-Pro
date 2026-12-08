@@ -1,7 +1,9 @@
 """Constants for the Keenetic Router Pro integration."""
 
 DOMAIN = "keenetic_router_pro"
-DEFAULT_PORT = 100
+# The router's web interface. Port 100 came from an old README that
+# forwarded it to the router's internal API on port 79 (issues #84/#85).
+DEFAULT_PORT = 80
 DEFAULT_SSL = False
 FAST_SCAN_INTERVAL = 10
 SLOW_SCAN_INTERVAL = 60

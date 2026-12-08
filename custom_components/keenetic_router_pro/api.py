@@ -15,6 +15,7 @@ import re
 
 from .const import (
     DOMAIN,
+    DEFAULT_PORT,
     CLOUD_MAX_CONCURRENCY,
     LOCAL_MAX_CONCURRENCY,
     CLOUD_MIN_REQUEST_INTERVAL,
@@ -396,6 +397,25 @@ class KeeneticUnsupportedAuthError(KeeneticAuthError):
     """
 
 
+class KeeneticLocalApiPortError(KeeneticAuthError):
+    """The address is the router's internal API (port 79), not its web UI.
+
+    An old README told users to forward port 100 to 127.0.0.1:79. That
+    server has no sign-in page: GET /auth answers 403 with "X-Detail:
+    ..., rci-local only". Retrying cannot help; the entry has to move
+    to the router's web port.
+    """
+
+
+def _is_rci_local(headers: Any) -> bool:
+    """True when a response comes from the router's internal API (port 79)."""
+    try:
+        detail = headers.get("X-Detail") or ""
+    except AttributeError:
+        return False
+    return "rci-local" in str(detail).lower()
+
+
 class KeeneticClient:
 
     def __init__(
@@ -403,7 +423,7 @@ class KeeneticClient:
         host: str,
         username: str,
         password: str,
-        port: int = 100,
+        port: int = DEFAULT_PORT,
         ssl: bool = False,
         request_timeout: int = 15,
         use_challenge_auth: bool = False,
@@ -800,46 +820,85 @@ class KeeneticClient:
                 raise KeeneticNoInteractiveAuthError(
                     "Router has no interactive sign-in (GET /auth: 404)"
                 )
+            if status == 403 and _is_rci_local(headers):
+                raise KeeneticLocalApiPortError(
+                    f"{base} is the router's internal API (a forwarding "
+                    "rule to port 79), not its web interface; use the "
+                    "router's web port, usually 80"
+                )
             if status not in (200, 401):
                 raise KeeneticAuthError(
                     f"Unexpected status during challenge GET ({status})"
                 )
 
-            offered, endpoint = ndw4.parse_offer(headers)
-            if not offered:
-                cookie = await self._async_ndw2_sign_in(auth_url, headers, cookie)
-                return cookie, "NDW2"
-
+            # Issue #64 (5.2 Alpha): the internal API offered a challenge
+            # and then refused it. That is the wrong port, not a wrong
+            # password: reporting it as one sent users into a reauth
+            # loop that cannot succeed.
+            rci_local = _is_rci_local(headers)
             try:
-                cookie = await self._async_ndw4_sign_in(base, endpoint, cookie)
-                return cookie, "NDW4"
-            except ndw4.Ndw4CredentialsError as err:
-                raise KeeneticCredentialsError(f"NDW4 sign-in rejected: {err}") from err
-            except ndw4.Ndw4Error as err:
-                ndw4_error = err
+                offered, endpoint = ndw4.parse_offer(headers)
+                if not offered:
+                    cookie = await self._async_ndw2_sign_in(auth_url, headers, cookie)
+                    return cookie, "NDW2"
 
-            _status, headers, cookie = await self._async_auth_probe(auth_url)
-            if not headers.get("X-NDM-Challenge"):
-                raise KeeneticUnsupportedAuthError(
-                    f"NDW4 sign-in failed: {ndw4_error}"
+                try:
+                    cookie = await self._async_ndw4_sign_in(base, endpoint, cookie)
+                    return cookie, "NDW4"
+                except ndw4.Ndw4CredentialsError as err:
+                    raise KeeneticCredentialsError(f"NDW4 sign-in rejected: {err}") from err
+                except ndw4.Ndw4Error as err:
+                    ndw4_error = err
+
+                _status, headers, cookie = await self._async_auth_probe(auth_url)
+                if not headers.get("X-NDM-Challenge"):
+                    raise KeeneticUnsupportedAuthError(
+                        f"NDW4 sign-in failed: {ndw4_error}"
+                    )
+                _LOGGER.warning(
+                    "NDW4 sign-in to %s failed (%s) — trying the older NDW2 "
+                    "sign-in the router also offers",
+                    base,
+                    ndw4_error,
                 )
-            _LOGGER.warning(
-                "NDW4 sign-in to %s failed (%s) — trying the older NDW2 "
-                "sign-in the router also offers",
-                base,
-                ndw4_error,
-            )
-            try:
-                cookie = await self._async_ndw2_sign_in(auth_url, headers, cookie)
+                try:
+                    cookie = await self._async_ndw2_sign_in(auth_url, headers, cookie)
+                except KeeneticAuthError as err:
+                    raise KeeneticUnsupportedAuthError(
+                        f"NDW4 sign-in failed ({ndw4_error}) and the router "
+                        "refused NDW2"
+                    ) from err
+                return cookie, "NDW2"
             except KeeneticAuthError as err:
-                raise KeeneticUnsupportedAuthError(
-                    f"NDW4 sign-in failed ({ndw4_error}) and the router "
-                    "refused NDW2"
+                if not rci_local or isinstance(err, KeeneticLocalApiPortError):
+                    raise
+                raise KeeneticLocalApiPortError(
+                    f"{base} is the router's internal API (a forwarding "
+                    "rule to port 79), which refused the sign-in; use the "
+                    "router's web port, usually 80"
                 ) from err
-            return cookie, "NDW2"
         except (aiohttp.ClientError, asyncio.TimeoutError) as err:
             # A transport failure says nothing about the credentials.
             raise KeeneticApiError(f"Sign-in connection failed: {err}") from err
+
+    async def async_is_rci_local(self) -> bool:
+        """True when this address leads to the router's internal API.
+
+        That is port 79, reached through the forwarding rule an old
+        README asked for (100 -> 127.0.0.1:79). On many firmware versions
+        it answers RCI without any password, so every device on the
+        network can use it, and firmware updates keep breaking it. Its /auth answer carries
+        "X-Detail: ..., rci-local only". One GET /auth without
+        credentials; it changes nothing on the router.
+        """
+        try:
+            _status, headers, _cookie = await self._async_auth_probe(
+                f"{self._base}/auth"
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Internal-API check of %s failed: %s", self._base, err)
+            return False
+        return _is_rci_local(headers)
 
     async def _async_auth_probe(
         self, auth_url: str
@@ -1298,6 +1357,13 @@ class KeeneticClient:
 
         try:
             data = await self._rci_get("components/check-update")
+            # The router answers a check it could not make (update
+            # server unreachable, say) with HTTP 200 and an RCI error
+            # block. That is a failed check, not "no update": cached, it
+            # read as "up to date" for an hour and dropped a skip.
+            error = self._rci_error_message(data)
+            if error is not None:
+                raise KeeneticApiError(f"components/check-update: {error}")
         except Exception as err:  # noqa: BLE001
             self._fw_check_next = loop.time() + _FIRMWARE_CHECK_RETRY_SECONDS
             _LOGGER.debug(

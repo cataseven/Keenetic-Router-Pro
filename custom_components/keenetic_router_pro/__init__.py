@@ -36,6 +36,7 @@ from .api import (
     KeeneticClient,
     KeeneticApiError,
     KeeneticCredentialsError,
+    KeeneticLocalApiPortError,
     KeeneticUnsupportedAuthError,
     describe_error,
 )
@@ -89,6 +90,14 @@ def async_get_router_session(hass: HomeAssistant) -> ClientSession:
 # the moment that entry is reconfigured to use HTTPS.
 ISSUE_INSECURE_HTTP = "insecure_http"
 
+# Issues #84/#85: the entry talks to the router's internal API on port 79
+# through the forwarding rule an old README asked for (100 -> 79).
+ISSUE_RCI_LOCAL_PORT = "rci_local_port"
+_RCI_LOCAL_LEARN_MORE = (
+    "https://github.com/cataseven/Keenetic-Router-Pro"
+    "#moving-from-port-100-to-port-80"
+)
+
 
 def _is_loopback_host(host: str) -> bool:
     """Return True when ``host`` is a loopback address / hostname.
@@ -139,9 +148,45 @@ def _async_update_insecure_http_issue(
             translation_key=ISSUE_INSECURE_HTTP,
             translation_placeholders={"host": host, "title": entry.title},
             learn_more_url=(
-                "https://github.com/cataseven/Keenetic-Router-Pro/"
-                "blob/main/SECURITY.md"
+                "https://github.com/cataseven/Keenetic-Router-Pro/blob/main/"
+                "custom_components/keenetic_router_pro/SECURITY.md"
             ),
+        )
+    else:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+
+@callback
+def _async_update_rci_local_issue(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    host: str,
+    port: int,
+    active: bool,
+) -> None:
+    """Raise / clear the Repairs card for an entry on the internal API port.
+
+    That port answers the router's API without a password, so every
+    device on the network can use it, and firmware updates keep
+    breaking it. The card tells the user to reconfigure to the web
+    port and delete the forwarding rule; it goes away on the first
+    setup that no longer reaches the internal API.
+    """
+    issue_id = f"{ISSUE_RCI_LOCAL_PORT}_{entry.entry_id}"
+    if active:
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_RCI_LOCAL_PORT,
+            translation_placeholders={
+                "title": entry.title,
+                "host": host,
+                "port": str(port),
+            },
+            learn_more_url=_RCI_LOCAL_LEARN_MORE,
         )
     else:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
@@ -365,6 +410,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     try:
         await client.async_start(session)
+    except KeeneticLocalApiPortError as err:
+        # The old 100 -> 79 forward on firmware that refuses it there.
+        # Retrying cannot help; the entry must move to the web port.
+        _async_update_rci_local_issue(hass, entry, host, port, True)
+        raise ConfigEntryError(
+            translation_domain=DOMAIN,
+            translation_key=ISSUE_RCI_LOCAL_PORT,
+            translation_placeholders={"port": str(port)},
+        ) from err
     except KeeneticUnsupportedAuthError as err:
         # Must come before KeeneticAuthError (it is a subclass). A
         # reauth flow can never succeed here — the password is likely
@@ -395,6 +449,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise ConfigEntryNotReady(
             f"Could not connect to Keenetic router: {err}"
         ) from err
+
+    # Signed in, but possibly through the internal API, which needs no
+    # password at all on most firmware. One GET /auth tells.
+    _async_update_rci_local_issue(
+        hass, entry, host, port, await client.async_is_rci_local()
+    )
 
     coordinator = KeeneticCoordinator(hass, client)
 
@@ -621,3 +681,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     return True
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Drop the entry's internal-API card when the entry is deleted.
+
+    Not in unload: a reload would hide the card until setup ran again,
+    and an entry whose setup failed is never unloaded.
+    """
+    ir.async_delete_issue(
+        hass, DOMAIN, f"{ISSUE_RCI_LOCAL_PORT}_{entry.entry_id}"
+    )

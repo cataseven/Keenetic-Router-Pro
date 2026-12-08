@@ -1,6 +1,7 @@
 """Firmware update platform for Keenetic Router Pro."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -10,9 +11,11 @@ from homeassistant.components.update import (
     UpdateEntityFeature,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoredExtraData
 
 from .api import KeeneticClient
 from .const import DOMAIN, DATA_CLIENT, DATA_COORDINATOR
@@ -50,7 +53,111 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class KeeneticFirmwareUpdate(ControllerEntity, UpdateEntity):
+_ATTR_SKIPPED_VERSION = "skipped_version"
+
+
+class _KeptSkip:
+    """Keep the firmware version the user skipped until they un-skip it.
+
+    Home Assistant keeps a skip only while the offered version stays
+    the same. One state write with another offer drops it, for example
+    when the router answered the update check with an error, or a mesh
+    node briefly stopped reporting ``fw-available``. A restart or reload
+    while the entity was unavailable loses it too, because an
+    unavailable state is saved without attributes. Either way the
+    skipped update came back.
+
+    So the entity keeps its own copy in its restore data and, whenever
+    the router offers that version again, skips it again through
+    ``UpdateEntity.async_skip``. The copy goes when the user clears the
+    skip, skips another version, or installs the skipped one. Any other
+    version is offered as usual.
+    """
+
+    _kept_skip: str | None = None
+    # Home Assistant's own skip as of the last state write.
+    _ha_skip: str | None = None
+    _reapply_task: asyncio.Task | None = None
+
+    @property
+    def extra_restore_state_data(self) -> RestoredExtraData:
+        return RestoredExtraData({"kept_skip": self._kept_skip})
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        extra = await self.async_get_last_extra_data()
+        kept = extra.as_dict().get("kept_skip") if extra is not None else None
+        self._kept_skip = kept if isinstance(kept, str) else None
+        # UpdateEntity restored its own skip from this same saved state.
+        last = await self.async_get_last_state()
+        restored = last.attributes.get(_ATTR_SKIPPED_VERSION) if last else None
+        self._ha_skip = restored if isinstance(restored, str) else None
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._reapply_task is not None:
+            self._reapply_task.cancel()
+        await super().async_will_remove_from_hass()
+
+    def _skip_to_reapply(self) -> str | None:
+        """The kept skip, when the router offers that version again."""
+        kept = self._kept_skip
+        if kept is None or self._ha_skip is not None or not self.available:
+            return None
+        installed = self.installed_version
+        if installed is None or installed == kept or self.latest_version != kept:
+            return None
+        return kept
+
+    def _async_write_ha_state(self) -> None:
+        if self._skip_to_reapply() is not None:
+            # Write once with the skip in place, rather than announce
+            # the skipped update and hide it again a moment later.
+            if self._reapply_task is None or self._reapply_task.done():
+                self._reapply_task = self.hass.async_create_task(
+                    self._async_reapply_skip()
+                )
+            return
+        super()._async_write_ha_state()
+        self._remember_skip()
+
+    async def _async_reapply_skip(self) -> None:
+        kept = self._skip_to_reapply()
+        if kept is None:
+            # The offer changed in the meantime: write it as it is.
+            self.async_write_ha_state()
+            return
+        self._ha_skip = kept
+        try:
+            await self.async_skip()
+        except HomeAssistantError:
+            # Not skippable after all; forget it rather than retry.
+            self._ha_skip = self._kept_skip = None
+            self.async_write_ha_state()
+
+    def _remember_skip(self) -> None:
+        """Follow Home Assistant's skip after each state write."""
+        state = self.hass.states.get(self.entity_id) if self.entity_id else None
+        if state is None or state.state == STATE_UNAVAILABLE:
+            # Written without attributes: the skip is unchanged.
+            return
+        skipped = state.attributes.get(_ATTR_SKIPPED_VERSION)
+        before, self._ha_skip = self._ha_skip, skipped
+        if skipped is not None:
+            self._kept_skip = skipped
+            return
+        kept = self._kept_skip
+        if kept is None:
+            return
+        if self.installed_version == kept:
+            # The skipped version is installed now.
+            self._kept_skip = None
+        elif before is not None and self.latest_version == kept:
+            # Cleared while the same version is still offered. Home
+            # Assistant only does that when the user asks for it.
+            self._kept_skip = None
+
+
+class KeeneticFirmwareUpdate(_KeptSkip, ControllerEntity, UpdateEntity):
     """Firmware update entity for the main Keenetic router."""
 
     _attr_has_entity_name = True
@@ -234,7 +341,7 @@ class KeeneticFirmwareUpdate(ControllerEntity, UpdateEntity):
         await self.coordinator.async_request_refresh()
 
 
-class KeeneticMeshFirmwareUpdate(MeshEntity, UpdateEntity):
+class KeeneticMeshFirmwareUpdate(_KeptSkip, MeshEntity, UpdateEntity):
     """Firmware update entity for a Keenetic mesh node."""
 
     _attr_has_entity_name = True

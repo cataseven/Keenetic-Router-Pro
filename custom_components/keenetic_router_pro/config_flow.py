@@ -37,6 +37,7 @@ from .api import (
     KeeneticClient,
     KeeneticApiError,
     KeeneticCredentialsError,
+    KeeneticLocalApiPortError,
     KeeneticUnsupportedAuthError,
 )
 from .const import (
@@ -56,16 +57,47 @@ from .const import (
 _LOGGER = logging.getLogger(f"custom_components.{DOMAIN}.config_flow")
 
 
-STEP_USER_DATA_SCHEMA = vol.Schema(
-    {
-        vol.Required(CONF_HOST, default="192.168.1.1"): str,
-        vol.Optional(CONF_PORT, default=DEFAULT_PORT): int,
-        vol.Required(CONF_USERNAME, default="admin"): str,
-        vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR,
-        vol.Optional(CONF_SSL, default=DEFAULT_SSL): bool,
-        vol.Optional(CONF_USE_CHALLENGE_AUTH, default=False): bool,
-    }
-)
+def _clean_host(value: Any) -> str:
+    """Strip the paste mistakes users make in the Host field (issue #43).
+
+    ``https://<name>.keenetic.pro/`` becomes ``<name>.keenetic.pro``;
+    otherwise the client would build ``http://https://...`` URLs.
+    """
+    host = str(value or "").strip()
+    for prefix in ("https://", "http://"):
+        if host.lower().startswith(prefix):
+            host = host[len(prefix):]
+    return host.rstrip("/").strip()
+
+
+def _connection_schema(values: dict[str, Any], default_host: str) -> vol.Schema:
+    """The connection form, pre-filled with ``values``.
+
+    After a failed connection test the form is shown again with what the
+    user typed, not reset to the defaults: resetting made a KeenDNS name
+    or a second router's address look "not accepted" when the router
+    simply could not be reached (issue #74). The password is never
+    pre-filled.
+    """
+    return vol.Schema(
+        {
+            vol.Required(
+                CONF_HOST, default=values.get(CONF_HOST) or default_host
+            ): str,
+            vol.Optional(
+                CONF_PORT, default=values.get(CONF_PORT, DEFAULT_PORT)
+            ): int,
+            vol.Required(
+                CONF_USERNAME, default=values.get(CONF_USERNAME) or "admin"
+            ): str,
+            vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR,
+            vol.Optional(CONF_SSL, default=values.get(CONF_SSL, DEFAULT_SSL)): bool,
+            vol.Optional(
+                CONF_USE_CHALLENGE_AUTH,
+                default=values.get(CONF_USE_CHALLENGE_AUTH, False),
+            ): bool,
+        }
+    )
 
 
 class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -149,11 +181,7 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 # and a confusing 401. We do this *before* handing the
                 # value to KeeneticClient so the downstream client and
                 # the stored config entry both see the clean form.
-                raw_host = str(user_input.get(CONF_HOST) or "").strip()
-                for prefix in ("https://", "http://"):
-                    if raw_host.lower().startswith(prefix):
-                        raw_host = raw_host[len(prefix):]
-                raw_host = raw_host.rstrip("/").strip()
+                raw_host = _clean_host(user_input.get(CONF_HOST))
                 if raw_host:
                     user_input[CONF_HOST] = raw_host
 
@@ -171,6 +199,14 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                              user_input[CONF_HOST], user_input[CONF_PORT])
                 
                 await client.async_start(session)
+                # On firmware that still answers it without a password,
+                # sign-in "works" on the old 100 -> 79 forward. Refuse it:
+                # nobody should set that up now (issues #84/#85).
+                if await client.async_is_rci_local():
+                    raise KeeneticLocalApiPortError(
+                        f"{user_input[CONF_HOST]}:{user_input[CONF_PORT]} is "
+                        "the router's internal API"
+                    )
                 system_info = await client.async_get_system_info()   
                 interfaces = await client.async_get_interfaces()
                 mac = None
@@ -252,6 +288,9 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 # hunting for a typo that wasn't there (issue #71).
                 _LOGGER.error("Router sign-in not supported: %s", err)
                 errors["base"] = "ndw4_unsupported"
+            except KeeneticLocalApiPortError as err:
+                _LOGGER.error("Wrong port: %s", err)
+                errors["base"] = "rci_local_port"
             except KeeneticCredentialsError as err:
                 _LOGGER.error("Authentication failed: %s", err)
                 errors["base"] = "invalid_auth"
@@ -280,19 +319,10 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "unknown"
 
         default_host = self._discovered_host or "192.168.1.1"
-        
+
         return self.async_show_form(
             step_id="user",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_HOST, default=default_host): str,
-                    vol.Optional(CONF_PORT, default=DEFAULT_PORT): int,
-                    vol.Required(CONF_USERNAME, default="admin"): str,
-                    vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR,
-                    vol.Optional(CONF_SSL, default=DEFAULT_SSL): bool,
-                    vol.Optional(CONF_USE_CHALLENGE_AUTH, default=False): bool,
-                }
-            ),
+            data_schema=_connection_schema(user_input or {}, default_host),
             errors=errors,
             description_placeholders={
                 "name": self._discovered_name or "Keenetic Router"
@@ -374,7 +404,7 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     # ----- Shared connection test helper -----
     async def _async_try_connect(
-        self, candidate: dict[str, Any]
+        self, candidate: dict[str, Any], *, check_internal_api: bool = True
     ) -> str | None:
         """Verify credentials by attempting an actual API session.
 
@@ -398,6 +428,11 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 use_challenge_auth=candidate.get(CONF_USE_CHALLENGE_AUTH, False),
             )
             await client.async_start(session)
+            if check_internal_api and await client.async_is_rci_local():
+                raise KeeneticLocalApiPortError(
+                    f"{candidate[CONF_HOST]}:{candidate.get(CONF_PORT)} is the "
+                    "router's internal API"
+                )
             # Issue #64: record the scheme that actually authenticated —
             # async_start falls back from Basic to the challenge
             # handshake on KeeneticOS 5.x. Callers persist this so the
@@ -407,6 +442,9 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         except KeeneticUnsupportedAuthError as err:
             _LOGGER.warning("Router sign-in not supported: %s", err)
             return "ndw4_unsupported"
+        except KeeneticLocalApiPortError as err:
+            _LOGGER.warning("Wrong port: %s", err)
+            return "rci_local_port"
         except KeeneticCredentialsError as err:
             _LOGGER.debug("Auth test failed: %s", err)
             return "invalid_auth"
@@ -448,7 +486,11 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_USERNAME: user_input[CONF_USERNAME],
                 CONF_PASSWORD: user_input[CONF_PASSWORD],
             }
-            err = await self._async_try_connect(candidate)
+            # Reauth cannot change the port; Reconfigure is the way out
+            # of the internal API, and the Repairs card says so.
+            err = await self._async_try_connect(
+                candidate, check_internal_api=False
+            )
             if err is None:
                 # Modern HA helper (≥ 2024.5): merges new data, triggers
                 # a reload of the entry, and aborts this flow — replaces
@@ -528,6 +570,9 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # Tracked-client list, ping interval, and any other
             # options stay untouched because they live in
             # ``entry.options``, not ``entry.data``.
+            user_input[CONF_HOST] = (
+                _clean_host(user_input.get(CONF_HOST)) or user_input[CONF_HOST]
+            )
             candidate = {
                 **existing,
                 CONF_HOST: user_input[CONF_HOST],
@@ -565,33 +610,12 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
             errors["base"] = err
 
+        # After a failed test, show what the user just typed, not the old
+        # values. No default on password — see rationale on reauth.
         return self.async_show_form(
             step_id="reconfigure_confirm",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_HOST,
-                        default=existing.get(CONF_HOST, "192.168.1.1"),
-                    ): str,
-                    vol.Optional(
-                        CONF_PORT,
-                        default=existing.get(CONF_PORT, DEFAULT_PORT),
-                    ): int,
-                    vol.Required(
-                        CONF_USERNAME,
-                        default=existing.get(CONF_USERNAME, "admin"),
-                    ): str,
-                    # No default on password — see rationale on reauth.
-                    vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR,
-                    vol.Optional(
-                        CONF_SSL,
-                        default=existing.get(CONF_SSL, DEFAULT_SSL),
-                    ): bool,
-                    vol.Optional(
-                        CONF_USE_CHALLENGE_AUTH,
-                        default=existing.get(CONF_USE_CHALLENGE_AUTH, False),
-                    ): bool,
-                }
+            data_schema=_connection_schema(
+                user_input or existing, existing.get(CONF_HOST) or "192.168.1.1"
             ),
             errors=errors,
         )

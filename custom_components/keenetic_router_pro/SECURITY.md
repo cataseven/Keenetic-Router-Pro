@@ -118,9 +118,9 @@ these switches are guarded more than the others:
 
 The router password field uses Home Assistant's password selector,
 which renders as dots in the UI on every config-flow step (initial
-setup, SSDP-discovered confirm, the future re-auth / reconfigure
-flow). This prevents shoulder-surfing and accidental screenshot
-leaks during setup.
+setup, SSDP-discovered confirm, re-authentication and reconfigure).
+This prevents shoulder-surfing and accidental screenshot leaks during
+setup.
 
 ## What this integration **cannot** protect
 
@@ -146,11 +146,23 @@ Practical implications:
   poll (every 10 seconds by default). Anyone on the same broadcast
   domain can capture them.
 
+### Do not forward a port to the router's port 79
+
+Port 79 is the router's internal API. On many firmware versions (for
+example 5.1.x) it answers without a password, so anyone who can reach
+a port forwarded to it can use the router's API. Earlier versions of the README said to forward port 100 to
+port 79. Connect Home Assistant to the router's web port instead
+(80, or 443 with SSL for a KeenDNS name) and delete that rule. See
+[Moving from port 100 to port 80](https://github.com/cataseven/Keenetic-Router-Pro#moving-from-port-100-to-port-80).
+
 ### Recommended hygiene
 
-- **Use HTTPS / TLS** between Home Assistant and the router whenever
-  possible. Even self-signed certificates are better than plaintext
-  HTTP for LAN traffic.
+- **Use HTTPS / TLS** between Home Assistant and the router where it
+  works. Home Assistant checks the router's certificate, so HTTPS
+  works with the router's KeenDNS name (port 443) and the certificate
+  the router has for that name. Against a bare LAN IP address the
+  check most likely fails, so on the local network you will usually
+  connect over plain HTTP (port 80), with the risk described above.
 - Restrict the file permissions of `<config>/.storage/`:
   `chmod 600 <config>/.storage/core.config_entries`. This won't help
   against a user with root or the `homeassistant` user, but it does
@@ -169,6 +181,5 @@ Practical implications:
 
 ## What changed recently
 
-See [`CHANGELOG.md`](CHANGELOG.md) for the per-release security
-history. Security-related changes are flagged with 🔒 in the changelog
-entries.
+See the [release notes](https://github.com/cataseven/Keenetic-Router-Pro/releases)
+for the per-release security history.

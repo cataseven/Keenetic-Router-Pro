@@ -3,14 +3,14 @@
     "step": {
       "user": {
         "title": "Keenetic Router Pro",
-        "description": "Enter your Keenetic router credentials",
+        "description": "Enter the router's address and credentials. On your home network use the router's LAN address (for example 192.168.1.1) and port 80, the address you open its web interface with; no port forwarding is needed. For a router reached over the internet through KeenDNS (for example one without a public IP), enter its KeenDNS name (name.keenetic.pro), port 443 and turn on SSL.",
         "data": {
           "host": "Host",
           "port": "Port",
           "username": "Username",
           "password": "Password",
           "ssl": "Use SSL",
-          "use_challenge_auth": "Use Challenge Auth (NDW2/NDW4, required for newer models like Hero and for KeeneticOS 5.2)"
+          "use_challenge_auth": "Use Challenge Auth (NDW2/NDW4; usually leave off, the sign-in method is chosen automatically)"
         }
       },
       "select_clients": {
@@ -24,6 +24,7 @@
     "error": {
       "invalid_auth": "Invalid authentication credentials",
       "ndw4_unsupported": "The router requires the new KeeneticOS 5.2 sign-in (NDW4) and it could not be completed. Your password may well be correct — please enable debug logging and report it on GitHub issue #71.",
+      "rci_local_port": "This port leads to the router's internal API (the old 100 → 79 forwarding rule), not to its web interface. Use the router's web port, usually 80.",
       "cannot_connect": "Cannot connect to router",
       "unknown": "Unknown error occurred"
     },
@@ -138,6 +139,15 @@
     },
     "port_forward_set_failed": {
       "message": "Could not change the port forwarding rule: {error}"
+    },
+    "rci_local_port": {
+      "message": "Port {port} leads to the router's internal API (the old 100 → 79 forwarding rule), which refused the sign-in. Reconfigure the entry to the router's web port, usually 80"
+    }
+  },
+  "issues": {
+    "rci_local_port": {
+      "title": "{title}: connected through the router's internal API",
+      "description": "**{title}** connects to `{host}:{port}`. That port is forwarded to the router's internal API (port 79), which on many firmware versions answers without a password: any device on your network that can reach it can use the router's API, and KeeneticOS updates keep breaking this setup.\n\nTo fix it:\n1. Settings → Devices & services → Keenetic Router Pro → ⋮ → Reconfigure: set Port to 80 (the router's web interface), SSL off, and enter the router's user name and password.\n2. In the router's web interface, delete the forwarding rule to port 79 (Network rules → Forwarding) and any firewall rules you made for it.\n\nThis card disappears once the entry no longer uses that port."
     }
   }
 }
