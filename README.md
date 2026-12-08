@@ -39,6 +39,7 @@ An advanced Home Assistant integration for Keenetic routers. Provides mesh netwo
 * **Update entity** for each mesh node (with install support)
 * Firmware version sensor (current version, channel, architecture details)
 * Binary sensor for update availability
+* **Skip** works as you expect: a skipped version stays skipped until you un-skip it or a different version comes out, also across restarts and router hiccups
 
 ### 🔐 VPN Management
 
@@ -178,101 +179,61 @@ For each tracked client, two new controls:
 
 ### 1. Web management interface must be enabled on the router
 
-### 2. 🔒 Security, Firewall & Port Forwarding
+### 2. No port forwarding or firewall rule needed
 
-To use this integration **securely**, it is strongly recommended to configure **Firewall rules** and **Port Forwarding** properly on your Keenetic router. This section explains *why* it matters and *how* to do it.
+Home Assistant connects to the router's web interface on your local network, with the same address, user name and password you use in your browser. You do not need any port forwarding or firewall rule for this integration. For a router at another site, see [Adding a remote router](#adding-a-remote-router-another-site-no-public-ip).
 
-### 3. ⚠️ Why Firewall Configuration Is Important
+🚫 **Do not open the router's web interface (port 80 or 443) to the internet for this integration.** Keenetic blocks it by default; leave it that way. The only exception is a router at another site, reached over its KeenDNS name.
 
-* Home Assistant communicates with the router via its **web management API**
-* Exposing router services directly to the internet **without restrictions** is a security risk
-* Proper firewall rules ensure:
-  * Only trusted devices (Home Assistant) can access the router
-  * No unintended WAN access to router management services
+### Moving from port 100 to port 80
 
-Think of the firewall as a bouncer with a clipboard. Only invited guests get in.
+Earlier versions of this guide said to forward port `100` to port `79`. Port `79` is the router's internal API. On many firmware versions (for example 5.1.x) it answers without a password, so anyone on your network who can reach port `100` can use the router's API. KeeneticOS updates also break it (for example 5.1.9 and 5.2).
 
----
+If you use that setup, Home Assistant now shows a Repairs card **"*router name*: connected through the router's internal API"**. Where the router refuses the sign-in on that port, setup fails with **"Port 100 leads to the router's internal API ..."**.
 
-### 4. 🔌 Port Forwarding
+To move:
 
-#### How to Configure Port Forwarding
-1. Enable UPnP if it is not
-2. Go to **Internet > Port forwarding**
-3. Add a new rule:
-
-| Setting       | Value                              |
-| ------------- | ---------------------------------- |
-| Service       | Home Assistant Router API          |
-| Protocol      | TCP                                |
-| External Port | `100`                              |
-| Internal IP   | Router LAN IP (e.g. `192.168.1.1`) |
-| Internal Port | `79`                               |
-
-![image1](images/pp.png)
-
-🚫 **Never expose port 80/443 to WAN without firewall rules**
+1. In Home Assistant, open **Settings → Devices & Services → Keenetic Router Pro → ⋮ → Reconfigure** and enter **Port** `80`, **Use SSL** off, and the router's user name and password.
+2. In the router's web interface, delete the forwarding rule to port `79` (**Network rules → Forwarding**).
+3. Delete the firewall rules you made for it. They did not protect port `100`: they apply to traffic from the internet, not to devices on your home network.
 
 ---
 
-### 5. 🛡️ Firewall Rules (Recommended & Safe)
-
-Use **Firewall rules** to restrict access.
-
-#### Recommended Firewall Setup
-
-1. Go to **Network Rules > Firewall**
-2. Create a new rule for your **PPPoE** connection:
-
-| Option      | Value                                   |
-| ----------- | --------------------------------------- |
-| Direction   | Input                                   |
-| Source      | Home Assistant IP (e.g. `192.168.1.50`) |
-| Destination | Router                                  |
-| Service     | Custom port                             |
-| Action      | Allow                                   |
-
-3. Create a second rule:
-
-| Option      | Value        |
-| ----------- | ------------ |
-| Direction   | Input        |
-| Source      | Any          |
-| Destination | Router       |
-| Service     | Custom port  |
-| Action      | Deny         |
-
-✅ Ensure **only Home Assistant** can talk to the router API.
-
-![image2](images/firewall.png)
-
----
-
-### 6. Add the Integration
+### 3. Add the Integration
 
 Settings > Devices & Services > Add Integration > **Keenetic Router Pro**
 
-### 7. Connection Details
+### 4. Connection Details
 
 | Field              | Description                                                      | Example       |
 | ------------------ | ---------------------------------------------------------------- | ------------- |
-| Host               | Router IP address                                                | `192.168.1.1` |
-| Port               | Web interface port                                               | `100`         |
-| Username           | Admin username                                                   | `admin`       |
+| Host               | Router IP address, or its KeenDNS name for a remote router       | `192.168.1.1` |
+| Port               | The router's web interface port: 80 (or 443 with SSL for a KeenDNS name) | `80` |
+| Username           | Admin username (the same as on the router's web page)            | `admin`       |
 | Password           | Admin password (masked input)                                    | `********`    |
-| Use Challenge Auth | Enable for newer models (e.g. Hero) and KeeneticOS 5.2 (NDW2/NDW4 sign-in) | `off`         |
+| Use SSL            | Off on the local network; on for a KeenDNS name (port 443)       | `off`         |
+| Use Challenge Auth | Usually leave off: the integration picks Basic, NDW2 or NDW4 by itself. Turning it on only skips the Basic attempt | `off`         |
 
 > [!NOTE]
-> **Use Challenge Auth** is required for newer Keenetic models such as the **Hero** series and for **KeeneticOS 5.2**, which use the NDW2 / NDW4 challenge-response sign-in instead of Basic Auth. If the router refuses Basic Auth, the integration switches to the challenge sign-in on its own. Older models can leave it disabled.
+> On your home network, enter the address you open the web interface with: the router's LAN address (e.g. `192.168.1.1`) and port `80`, with **Use SSL** off. You do not need to pick a sign-in method: the integration chooses Basic, NDW2 or NDW4 by itself, so leave **Use Challenge Auth** off.
 
-### 8. Select Devices for Tracking and Other Device based managements
+#### Adding a remote router (another site, no public IP)
+
+Each router is added as its own integration entry (**Add Integration** again). For a router that Home Assistant cannot reach on the local network — for example a second site behind a carrier-grade NAT (gray IP) — use its **KeenDNS** name:
+
+1. On the remote router, enable KeenDNS and allow access to the web interface from the internet over that name (KeenDNS / Domain name settings).
+2. In Home Assistant: **Host** = the KeenDNS name only (e.g. `myhome.keenetic.pro`, without `https://`), **Port** = `443`, **SSL** = on, and the remote router's admin user and password.
+
+The integration recognises KeenDNS cloud names and polls them more gently (every 30 s) so the Keenetic cloud proxy does not throttle it. If the remote router is reachable through a VPN tunnel instead (for example its SSTP address), you can also enter that address, as long as the remote router allows web access on that interface.
+
+### 5. Select Devices for Tracking and Other Device based managements
 
 During setup (and later via the integration's **Configure** option), you can:
 
 * Choose which devices should be monitored via ping. Removing a device from this list later also deletes its Home Assistant device and entities.
 * Enable **Cross-subnet fallback** — turn this on if some of your tracked devices live on an isolated sub-network that Home Assistant can't ping directly (guest VLAN, IoT subnet, etc.). The integration will fall back to the router's own view of those devices' connection state. Leave off for a typical flat LAN.
 
-### 9. Changed your router password or IP later?
+### 6. Changed your router password or IP later?
 
 You don't need to remove and re-add the integration.
 
@@ -492,7 +453,7 @@ The integration creates a switch for every existing port forwarding rule on the 
 * Turning a switch on or off changes the rule and saves the router configuration. The rule table is read back first: if the router did not apply the change, or changed a different rule, the change is undone, nothing is saved and you get an error.
 * Names show the comment, protocol, port and WAN interface, e.g. `Port forward NAS TCP 8443 (ISP)`.
 * Editing a rule in the router web UI gives it a new identity: the old switch becomes unavailable and a new (disabled) switch appears.
-* Covered: rules on a WAN interface that forward to a LAN host or address. Not shown, on purpose: rules that forward to the router itself — such as the port `100` → `79` rule from step 4 of the configuration, which this integration needs to reach the router — address-based rules and rules without a port.
+* Covered: rules on a WAN interface that forward to a LAN host or address. Not shown, on purpose: rules that forward to the router itself, address-based rules and rules without a port.
 * Rules are read once a minute.
 
 The `keenetic_router_pro.list_port_forwards` action reads the rules straight from the router. Select the router's configuration entry in the action editor, or use its `config_entry_id` in YAML. It returns a `rules` list with `index`, `name`, `interface`, `protocol`, `port`, `end_port`, `to_port` and `enabled`. An empty list means there are no rules; a read failure raises an error.
@@ -564,7 +525,7 @@ automation:
 | Keenetic Runner 4G | Basic Auth | LTE / data-usage features verified |
 
 > [!TIP]
-> Not sure which auth method your router uses? Try **Basic Auth** first (default). If the connection fails, switch to **Challenge Auth**.
+> You do not need to know which auth method your router uses: the sign-in method is chosen automatically.
 
 ---
 
@@ -572,10 +533,10 @@ automation:
 
 ### Connection Error
 
-1. Verify router IP address and port
+1. Use the router's LAN address and port `80` (port `443` with SSL only for a KeenDNS name)
 2. Verify username and password
 3. Ensure the web interface is enabled on the router
-4. If you have a newer model (e.g. **Hero**), enable **Use Challenge Auth** in the integration settings and try again
+4. **"Unexpected status during challenge GET (403)"** or a message about the router's **internal API** means the old port `100` setup: see [Moving from port 100 to port 80](#moving-from-port-100-to-port-80)
 5. If your password changed recently, look for a reauth prompt in **Settings → Devices & Services** instead of removing the integration
 
 ### Entities Not Appearing
