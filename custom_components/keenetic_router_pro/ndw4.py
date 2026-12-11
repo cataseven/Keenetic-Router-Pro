@@ -1,10 +1,12 @@
 """KeeneticOS 5.2 interactive sign-in (``x-ndw4-interactive``).
 
 KeeneticOS 5.2 moved web sign-in to a SCRAM-style handshake built on
-Argon2id and HMAC-SHA3-512. Once a router has migrated its password
-storage it rejects the older NDW2 challenge even for the right password,
-while still advertising it (issue #71). This module is the client side
-of the new handshake.
+Argon2id and HMAC-SHA3-512. An account the router holds in the new form
+is refused by the older NDW2 challenge even with the right password,
+although NDW2 is still advertised. An account whose password was set
+before 5.2 can have no NDW4 record yet: phase 1 refuses it, and NDW2
+still signs it in, as the router's own web interface does (issue #71).
+This module is the client side of the new handshake.
 
 The protocol is not officially documented. This implementation follows
 PR #68 by @asustek1978, verified on a Netcraze Ultra NC-1812, and was
@@ -58,10 +60,20 @@ class Ndw4Error(Exception):
 
 
 class Ndw4CredentialsError(Ndw4Error):
-    """The router refused the user name or password.
+    """The router refused the password (phase 2) or the session.
 
     Definitive: falling back to another scheme would only add a failed
     login towards the router's brute-force ban.
+    """
+
+
+class Ndw4LoginRefusedError(Ndw4Error):
+    """Phase 1 refused the login: the router has no NDW4 record for it.
+
+    Nothing derived from the password has been sent at that point, so
+    this is no password verdict. On KeeneticOS 5.2 it is what an account
+    whose password predates 5.2 gets (issue #71), and also what an
+    unknown user name gets. The caller may try NDW2 once.
     """
 
 
@@ -133,10 +145,12 @@ async def async_login(
     reply = _reply_data(headers)
     if reply is None:
         if status == 401:
-            # How the router answers a user name it doesn't know.
-            raise Ndw4CredentialsError("router refused the user name")
+            # An unknown user name, or an account with no NDW4 record yet.
+            raise Ndw4LoginRefusedError("router has no NDW4 sign-in for this user")
         raise Ndw4ProtocolError(f"phase 1: HTTP {status} without X-NDM-Data")
-    _raise_on_error_field(reply, "phase 1")
+    message = reply.get("error") or reply.get("e")
+    if isinstance(message, str) and message:
+        raise Ndw4LoginRefusedError(f"phase 1: {message}")
 
     salt_b64 = _text(reply, "salt", "phase 1")
     combined_nonce = _text(reply, "nonce", "phase 1")

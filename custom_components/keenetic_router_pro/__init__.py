@@ -435,7 +435,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # ConfigEntryAuthFailed, which HA wires into the reauth flow
         # (Repairs card + notification + async_step_reauth).
         raise ConfigEntryAuthFailed(
-            "Keenetic credentials were rejected"
+            f"Keenetic credentials were rejected: {err}"
         ) from err
     except KeeneticApiError as err:
         # Includes the other KeeneticAuthError cases (an unexpected /auth

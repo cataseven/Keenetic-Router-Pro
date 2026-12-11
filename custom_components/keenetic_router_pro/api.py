@@ -108,6 +108,15 @@ _FIRMWARE_CHECK_RETRY_SECONDS = 120.0
 # costs failed logins towards the router's brute-force ban.
 _UNSUPPORTED_SIGN_IN_RETRY_SECONDS = 300.0
 
+# Issue #71: (router base URL, user name) pairs that NDW4 refused at phase 1
+# (no NDW4 record; the refusal does not depend on the password). Later
+# sign-ins go straight to NDW2 so they do not repeat a refusal the router may
+# count towards its brute-force ban: adding the integration signs in four
+# times within minutes (form, setup, options, reload), and a typo in a form
+# costs a retry. A pair is dropped only once NDW4 gets past phase 1 for it.
+# Kept in memory only, never logged; a restart costs one refusal again.
+_NDW2_FIRST: set[tuple[str, str]] = set()
+
 # Port forwarding rules (``ip static``) change only when someone edits
 # them, so the 10-second coordinator tick is answered from a cache and
 # the router is asked once a minute (and right after a toggle).
@@ -369,8 +378,8 @@ class KeeneticCredentialsError(KeeneticAuthError):
 
     Raised only where the router's answer leaves no other reading: the
     final Basic 401 (after the interactive fallback was tried), an NDW4
-    password/user rejection, and an NDW2 401 on a router that offers
-    only NDW2. Protocol trouble, unexpected statuses and transport
+    password rejection, an NDW2 401 on a router that offers only NDW2,
+    and an NDW2 401 after NDW4 had no sign-in for the user (issue #71). Protocol trouble, unexpected statuses and transport
     errors stay plain ``KeeneticAuthError`` / ``KeeneticApiError``.
     Once seen, the client stops signing in (see ``_async_sign_in``):
     retrying a wrong password only feeds the router's brute-force ban.
@@ -654,10 +663,11 @@ class KeeneticClient:
             self._credentials_rejected = err
             self._last_sign_in_error = err
             _LOGGER.error(
-                "Keenetic router %s:%s rejected the user name or password; not "
-                "signing in again until the credentials are updated",
+                "Keenetic router %s:%s rejected the sign-in (%s); not signing "
+                "in again until the credentials are updated",
                 self._host,
                 self._port,
+                err,
             )
             raise
         except KeeneticUnsupportedAuthError as err:
@@ -798,12 +808,15 @@ class KeeneticClient:
         """Sign in to the router at ``base``; return (session cookie, scheme).
 
         KeeneticOS 5.2 offers NDW4 and, on most units, still NDW2 — which
-        it then refuses even for the right password once the stored
-        password has been migrated (issue #71). So NDW4 always wins when
-        offered, and a rejected password there is final: trying NDW2 as
-        well would only add a failed login towards the router's
-        brute-force ban. NDW2 is tried after NDW4 only when NDW4 broke
-        for some other reason. Older firmware offers only NDW2.
+        it refuses even for the right password for an account it holds in
+        the new form. So NDW4 goes first when offered, and a password it
+        rejects (phase 2) is final: trying NDW2 as well would only add a
+        failed login towards the router's brute-force ban. NDW2 is tried
+        after NDW4 when NDW4 has no sign-in for the user (phase 1, before
+        anything derived from the password is sent: an account whose
+        password predates 5.2, issue #71), the way the router's own web
+        interface does it, and when NDW4 broke for another reason. Older
+        firmware offers only NDW2.
 
         ``probe`` is a GET /auth result the caller already holds.
 
@@ -842,10 +855,52 @@ class KeeneticClient:
                     cookie = await self._async_ndw2_sign_in(auth_url, headers, cookie)
                     return cookie, "NDW2"
 
+                hint = (base, self._username)
+                ndw2_refused = False
+                if hint in _NDW2_FIRST and headers.get("X-NDM-Challenge"):
+                    # This account signed in with NDW2 after NDW4 had no
+                    # sign-in for it: skip the refusal this time.
+                    try:
+                        cookie = await self._async_ndw2_sign_in(
+                            auth_url, headers, cookie
+                        )
+                        return cookie, "NDW2"
+                    except KeeneticCredentialsError:
+                        # A wrong password, or the account now has an NDW4
+                        # record (its password was set again): NDW4
+                        # decides, and drops the hint if it gets past
+                        # phase 1.
+                        ndw2_refused = True
+                    status, headers, cookie = await self._async_auth_probe(auth_url)
+                    if status not in (200, 401):
+                        raise KeeneticAuthError(
+                            f"Unexpected status during challenge GET ({status})"
+                        )
+                    offered, endpoint = ndw4.parse_offer(headers)
+                    if not offered:
+                        raise KeeneticCredentialsError(
+                            "NDW2 refused the user name or password and the "
+                            "router no longer offers NDW4"
+                        )
+
                 try:
                     cookie = await self._async_ndw4_sign_in(base, endpoint, cookie)
+                    _NDW2_FIRST.discard(hint)
                     return cookie, "NDW4"
+                except ndw4.Ndw4LoginRefusedError as err:
+                    if ndw2_refused:
+                        # Still no NDW4 record: the hint stays right, the
+                        # user name or password is wrong.
+                        raise KeeneticCredentialsError(
+                            f"NDW4 refused the user ({err}) and NDW2 refused "
+                            "the user name or password"
+                        ) from err
+                    return await self._async_ndw2_after_ndw4_refusal(
+                        auth_url, hint, err
+                    )
                 except ndw4.Ndw4CredentialsError as err:
+                    # Past phase 1, so the account has an NDW4 record.
+                    _NDW2_FIRST.discard(hint)
                     raise KeeneticCredentialsError(f"NDW4 sign-in rejected: {err}") from err
                 except ndw4.Ndw4Error as err:
                     ndw4_error = err
@@ -921,6 +976,49 @@ class KeeneticClient:
             _auth_scheme_names(headers),
         )
         return status, headers, ndw4.session_cookie(headers)
+
+    async def _async_ndw2_after_ndw4_refusal(
+        self, auth_url: str, hint: tuple[str, str], err: Exception
+    ) -> tuple[Optional[str], str]:
+        """Sign in with NDW2 after NDW4 phase 1 refused the login.
+
+        Issue #71: on KeeneticOS 5.2 an account whose password was set
+        before 5.2 has no NDW4 record. Phase 1 refuses it before anything
+        derived from the password is sent, and NDW2 still signs it in,
+        as the router's own web interface does. A wrong user name gets
+        the same refusal; NDW2 then answers 401, which stays a password
+        verdict. A fresh GET /auth is needed: the first session cookie
+        is spent, and the challenge belongs to it.
+        """
+        status, headers, cookie = await self._async_auth_probe(auth_url)
+        if status not in (200, 401):
+            # A proxy 5xx, say: no verdict on the account.
+            raise KeeneticAuthError(
+                f"Unexpected status during challenge GET ({status})"
+            ) from err
+        if not headers.get("X-NDM-Challenge"):
+            raise KeeneticCredentialsError(
+                "The router has no NDW4 sign-in for this user and offers no "
+                "other. Check the user name; if it is right, setting this "
+                "user's password again on the router creates an NDW4 sign-in"
+            ) from err
+        _LOGGER.debug(
+            "NDW4 has no sign-in for this user on %s (%s); signing in with "
+            "NDW2 like the router's web interface",
+            auth_url,
+            err,
+        )
+        # The refusal did not depend on the password, so remember it now:
+        # a retry after a typo then skips the refusal too.
+        _NDW2_FIRST.add(hint)
+        try:
+            cookie = await self._async_ndw2_sign_in(auth_url, headers, cookie)
+        except KeeneticCredentialsError as ndw2_err:
+            raise KeeneticCredentialsError(
+                "NDW4 has no sign-in for this user and NDW2 refused the user "
+                "name or password"
+            ) from ndw2_err
+        return cookie, "NDW2"
 
     async def _async_ndw4_sign_in(
         self, base: str, endpoint: Optional[str], cookie: Optional[str]
