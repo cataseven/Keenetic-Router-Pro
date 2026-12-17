@@ -44,7 +44,7 @@
     },
     "error": {
       "invalid_auth": "Geçersiz kimlik bilgileri",
-      "ndw4_unsupported": "Router yeni KeeneticOS 5.2 oturum açma yöntemini (NDW4) istiyor ve bu tamamlanamadı. Parolanız büyük olasılıkla doğru — lütfen debug kaydını açıp GitHub issue #71’e bildirin.",
+      "ndw4_unsupported": "Router yeni KeeneticOS 5.2 oturum açma yöntemini (NDW4) istiyor ve bu tamamlanamadı. Bu yöntem Home Assistant 2025.1 veya üstünü gerektirir. Sürümünüz uygunsa parolanız büyük olasılıkla doğru — lütfen debug kaydını açıp GitHub issue #71’e bildirin.",
       "rci_local_port": "Bu port router'ın web arayüzüne değil, iç API'sine çıkıyor (eski 100 → 79 port yönlendirme kuralı). Router'ın web portunu kullanın, genellikle 80.",
       "cannot_connect": "Router'a bağlanılamıyor",
       "unknown": "Bilinmeyen hata oluştu"
