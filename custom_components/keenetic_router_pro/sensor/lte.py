@@ -598,10 +598,32 @@ class KeeneticLteTemperatureSensor(_LteSensorBase):
     def name(self) -> str:
         return "LTE Modem Temperature"
 
+    async def async_added_to_hass(self) -> None:
+        """Ask for readings only while this sensor is enabled (issue #87)."""
+        await super().async_added_to_hass()
+        client = self.coordinator.client
+        client.request_modem_temperature(self._wan_id, True)
+        self.async_on_remove(
+            lambda: client.request_modem_temperature(self._wan_id, False)
+        )
+
+    @property
+    def _modem_readings(self) -> dict[str, float]:
+        """Readings asked from the modem itself, when the router has none."""
+        readings = (self._wan or {}).get("modem_temperatures")
+        return readings if isinstance(readings, dict) else {}
+
     @property
     def native_value(self) -> float | None:
-        v = _flat_or_nested(self._raw, self._mobile_sub, "temperature")
-        return safe_float(v)
+        v = safe_float(_flat_or_nested(self._raw, self._mobile_sub, "temperature"))
+        if v is None and self._modem_readings:
+            # Several sensors in one modem: the hottest one matters.
+            v = max(self._modem_readings.values())
+        return v
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        return {"readings": self._modem_readings} if self._modem_readings else None
 
 
 class KeeneticLteConnectionStateSensor(_LteSensorBase):

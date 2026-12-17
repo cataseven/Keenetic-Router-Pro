@@ -23,7 +23,7 @@
     },
     "error": {
       "invalid_auth": "Invalid authentication credentials",
-      "ndw4_unsupported": "The router requires the new KeeneticOS 5.2 sign-in (NDW4) and it could not be completed. Your password may well be correct — please enable debug logging and report it on GitHub issue #71.",
+      "ndw4_unsupported": "The router requires the new KeeneticOS 5.2 sign-in (NDW4) and it could not be completed. This sign-in needs Home Assistant 2025.1 or newer. If you already have that, your password may well be correct — please enable debug logging and report it on GitHub issue #71.",
       "rci_local_port": "This port leads to the router's internal API (the old 100 → 79 forwarding rule), not to its web interface. Use the router's web port, usually 80.",
       "cannot_connect": "Cannot connect to router",
       "unknown": "Unknown error occurred"
@@ -131,6 +131,18 @@
     }
   },
   "exceptions": {
+    "device_is_router": {
+      "message": "This is the router itself. To remove it, delete the integration entry"
+    },
+    "device_still_tracked": {
+      "message": "This device is still tracked. Remove it from the tracked devices under Configure; it is then deleted here too"
+    },
+    "device_still_on_router": {
+      "message": "The router still has this connection or mesh node, so it would come back. Delete it on the router first, or disable the device here"
+    },
+    "device_check_failed": {
+      "message": "Could not ask the router whether it still has this connection or mesh node ({error}). Try again when the integration is connected"
+    },
     "entry_not_loaded": {
       "message": "The selected Keenetic Router Pro entry is not loaded"
     },

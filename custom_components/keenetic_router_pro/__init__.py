@@ -331,15 +331,100 @@ def _async_remove_untracked_clients(hass: HomeAssistant, entry: ConfigEntry) -> 
 async def async_remove_config_entry_device(
     hass: HomeAssistant, config_entry: ConfigEntry, device_entry: Any
 ) -> bool:
-    """Let the user delete a client device that is no longer tracked.
+    """Let the user delete a device the integration no longer has data for.
 
-    A tracked client's device would come back on the next reload, and the
-    router / mesh / WAN devices belong to the integration itself, so those
-    are refused; remove the client from the tracked list instead.
+    Client devices: once they are off the tracked list. WAN / VPN, IPsec
+    and mesh devices: once the router no longer has them (issue #86),
+    which a fresh read decides. Anything that would come back on the next
+    reload is refused, with the reason: raising shows this text in the
+    dialog, where returning False only says "rejected by integration".
     """
     mac = _client_device_mac(device_entry)
-    return mac is not None and mac not in _tracked_macs(config_entry)
+    if mac is not None:
+        if mac not in _tracked_macs(config_entry):
+            return True
+        raise _device_refusal(
+            "device_still_tracked",
+            "This device is still tracked. Remove it from the tracked devices "
+            "under Configure; it is then deleted here too",
+        )
 
+    entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id) or {}
+    client: KeeneticClient | None = entry_data.get(DATA_CLIENT)
+    for domain, identifier in device_entry.identifiers:
+        if domain != DOMAIN:
+            continue
+        if identifier == config_entry.entry_id:
+            raise _device_refusal(
+                "device_is_router",
+                "This is the router itself. To remove it, delete the "
+                "integration entry",
+            )
+        try:
+            if client is None:
+                raise KeeneticApiError("the integration is not loaded")
+            on_router = await _async_router_has_sub_device(
+                client, config_entry.entry_id, identifier
+            )
+        except (KeeneticApiError, TimeoutError, ClientError, ValueError) as err:
+            error = describe_error(err)
+            raise _device_refusal(
+                "device_check_failed",
+                "Could not ask the router whether it still has this connection "
+                f"or mesh node ({error}). Try again when the integration is "
+                "connected",
+                error=error,
+            ) from err
+        if on_router:
+            raise _device_refusal(
+                "device_still_on_router",
+                "The router still has this connection or mesh node, so it would "
+                "come back. Delete it on the router first, or disable the "
+                "device here",
+            )
+        entry_data[DATA_DELETED_SUB_DEVICES].add(identifier)
+    return True
+
+
+def _device_refusal(key: str, message: str, **placeholders: str) -> HomeAssistantError:
+    """Why a device may not be deleted.
+
+    The text is passed along with its translation key: the dialog shows
+    the plain message, and cores before 2024.4 cannot build one from a key.
+    """
+    return HomeAssistantError(
+        message,
+        translation_domain=DOMAIN,
+        translation_key=key,
+        translation_placeholders=placeholders or None,
+    )
+
+
+async def _async_router_has_sub_device(
+    client: KeeneticClient, entry_id: str, identifier: str
+) -> bool:
+    """Ask the router whether a WAN / IPsec / mesh device still exists.
+
+    Identifiers come from utils.get_*_device_info. One this version does
+    not create (left by an older release) has nothing behind it. Raises
+    when the router cannot be read.
+    """
+    wan, cmap, mesh = f"{entry_id}_wan_", f"{entry_id}_cmap_", "mesh_"
+    if identifier.startswith(wan):
+        interfaces = await client.async_get_interfaces()
+        if not interfaces:
+            raise KeeneticApiError("the router returned no interfaces")
+        wans = await client.async_get_wan_interfaces(interfaces=interfaces)
+        return identifier[len(wan):] in {str(w.get("id")) for w in wans}
+    if identifier.startswith(cmap):
+        return identifier[len(cmap):] in await client.async_get_crypto_maps()
+    if identifier.startswith(mesh):
+        return identifier[len(mesh):] in await client.async_get_mesh_member_ids()
+    return False
+
+
+# Identifiers of sub-devices the user deleted since the entry was set up.
+DATA_DELETED_SUB_DEVICES = "deleted_sub_devices"
 
 SERVICE_LIST_PORT_FORWARDS = "list_port_forwards"
 ATTR_CONFIG_ENTRY_ID = "config_entry_id"
@@ -435,7 +520,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # ConfigEntryAuthFailed, which HA wires into the reauth flow
         # (Repairs card + notification + async_step_reauth).
         raise ConfigEntryAuthFailed(
-            "Keenetic credentials were rejected"
+            f"Keenetic credentials were rejected: {err}"
         ) from err
     except KeeneticApiError as err:
         # Includes the other KeeneticAuthError cases (an unexpected /auth
@@ -565,7 +650,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         DATA_CLIENT: client,
         DATA_COORDINATOR: coordinator,
         DATA_PING_COORDINATOR: ping_coordinator,
+        DATA_DELETED_SUB_DEVICES: set(),
     }
+
+    @callback
+    def _async_revive_deleted_sub_devices() -> None:
+        """Reload when a deleted connection exists on the router again.
+
+        The router reuses ids: a new tunnel is "Wireguard1" like the one
+        just deleted. The platforms add each id once per setup, so without
+        a reload the new connection would stay invisible.
+        """
+        deleted = hass.data[DOMAIN][entry.entry_id][DATA_DELETED_SUB_DEVICES]
+        if not deleted:
+            return
+        data = coordinator.data or {}
+        present = {f"{entry.entry_id}_wan_{i}" for i in data.get("wan_by_id") or {}}
+        present |= {f"{entry.entry_id}_cmap_{n}" for n in data.get("crypto_maps") or {}}
+        present |= {f"mesh_{cid}" for cid in data.get("mesh_nodes_by_cid") or {}}
+        if deleted & present:
+            deleted.clear()
+            hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
+
+    entry.async_on_unload(
+        coordinator.async_add_listener(_async_revive_deleted_sub_devices)
+    )
 
     @callback
     def _async_handle_new_device() -> None:

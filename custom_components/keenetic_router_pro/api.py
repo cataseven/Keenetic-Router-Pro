@@ -108,6 +108,15 @@ _FIRMWARE_CHECK_RETRY_SECONDS = 120.0
 # costs failed logins towards the router's brute-force ban.
 _UNSUPPORTED_SIGN_IN_RETRY_SECONDS = 300.0
 
+# Issue #71: (router base URL, user name) pairs that NDW4 refused at phase 1
+# (no NDW4 record; the refusal does not depend on the password). Later
+# sign-ins go straight to NDW2 so they do not repeat a refusal the router may
+# count towards its brute-force ban: adding the integration signs in four
+# times within minutes (form, setup, options, reload), and a typo in a form
+# costs a retry. A pair is dropped only once NDW4 gets past phase 1 for it.
+# Kept in memory only, never logged; a restart costs one refusal again.
+_NDW2_FIRST: set[tuple[str, str]] = set()
+
 # Port forwarding rules (``ip static``) change only when someone edits
 # them, so the 10-second coordinator tick is answered from a cache and
 # the router is asked once a minute (and right after a toggle).
@@ -117,6 +126,13 @@ _PORT_FORWARD_POLL_SECONDS = 60.0
 # line an hour instead of 360.
 _ABSENT_RECHECK_SECONDS = 3600.0
 _PORT_FORWARD_RETRY_SECONDS = 30.0
+# Modem temperature over an AT command (issue #87): how often to ask, how long
+# to wait after no usable answer, and how long one answer may take.
+_MODEM_TEMP_POLL_SECONDS = 120.0
+_MODEM_TEMP_RETRY_SECONDS = 900.0
+_MODEM_TEMP_TIMEOUT_SECONDS = 10.0
+# Quectel firmware / model names: EP06ELAR03A08M4G, EM12-G, RM520N-GL, ...
+_QUECTEL_NAME_RE = re.compile(r"(?:EC|EG|EM|EP|RG|RM)\d{2}", re.IGNORECASE)
 # Every rule carries an "index": an opaque string the router derives from
 # the rule's content (short or 32 hex digits depending on firmware). It
 # survives a toggle and changes when the rule is edited. It is the only
@@ -348,6 +364,66 @@ def _rotated_session_cookie(headers: Any, handshake_cookie: Optional[str]) -> Op
     return None
 
 
+def _is_quectel_modem(iface: Dict[str, Any]) -> bool:
+    """True when the interface payload names a Quectel modem."""
+    parts = [iface.get("ati"), iface.get("mobile"), iface]
+    parts = [p for p in parts if isinstance(p, dict)]
+    for part in parts:
+        if maker := str(part.get("manufacturer") or "").lower():
+            # The modem's own word. Sierra, for one, also has EM74xx models.
+            return "quectel" in maker
+    for part in parts:
+        for key in ("vendor", "model", "product", "description"):
+            if "quectel" in str(part.get(key) or "").lower():
+                return True
+        for key in ("model", "product", "revision", "fw", "firmware"):
+            if _QUECTEL_NAME_RE.match(str(part.get(key) or "").strip()):
+                return True
+    return False
+
+
+def _tty_lines(result: Any) -> List[str]:
+    """The modem's answer lines from a ``tty send`` reply, however nested."""
+    if isinstance(result, str):
+        return result.splitlines()
+    if isinstance(result, list):
+        return [line for item in result for line in _tty_lines(item)]
+    if isinstance(result, dict):
+        if "tty-out" in result:
+            return _tty_lines(result["tty-out"])
+        return [
+            line
+            for value in result.values()
+            if isinstance(value, (dict, list))
+            for line in _tty_lines(value)
+        ]
+    return []
+
+
+def _parse_qtemp(lines: List[str]) -> Dict[str, float]:
+    """Parse AT+QTEMP. Two shapes, by modem generation::
+
+        +QTEMP: 29,29,29               EC2x / EP06: three unnamed sensors
+        +QTEMP: "xo_therm_buf","34"    EG12 / RM5xx: one named sensor per line
+    """
+    readings: Dict[str, float] = {}
+    for line in lines:
+        head, sep, tail = line.partition("+QTEMP:")
+        if not sep or head.strip():
+            continue
+        name = None
+        for token in (t.strip().strip('"') for t in tail.split(",")):
+            try:
+                value = float(token)
+            except ValueError:
+                name = token or None
+                continue
+            # Absent sensors answer with placeholders such as -273 or 255.
+            if -40 <= value <= 150:
+                readings[name or f"sensor_{len(readings) + 1}"] = value
+    return readings
+
+
 class KeeneticApiError(Exception):
     """Base API error."""
 
@@ -369,8 +445,8 @@ class KeeneticCredentialsError(KeeneticAuthError):
 
     Raised only where the router's answer leaves no other reading: the
     final Basic 401 (after the interactive fallback was tried), an NDW4
-    password/user rejection, and an NDW2 401 on a router that offers
-    only NDW2. Protocol trouble, unexpected statuses and transport
+    password rejection, an NDW2 401 on a router that offers only NDW2,
+    and an NDW2 401 after NDW4 had no sign-in for the user (issue #71). Protocol trouble, unexpected statuses and transport
     errors stay plain ``KeeneticAuthError`` / ``KeeneticApiError``.
     Once seen, the client stops signing in (see ``_async_sign_in``):
     retrying a wrong password only feeds the router's brute-force ban.
@@ -442,6 +518,10 @@ class KeeneticClient:
         # challenge handshake. The flag keeps that retry to exactly once
         # per client, so a genuinely wrong password can't loop.
         self._basic_fallback_tried: bool = False
+        # Issue #87: modems whose temperature sensor is enabled, and their
+        # last readings as {interface id: (ask again at, readings)}.
+        self._modem_temp_wanted: set[str] = set()
+        self._modem_temps: Dict[str, tuple[float, Dict[str, float]]] = {}
         # Scheme behind the current session, for messages: "Basic",
         # "NDW2" or "NDW4".
         self._auth_scheme: str = "NDW2" if use_challenge_auth else "Basic"
@@ -654,10 +734,11 @@ class KeeneticClient:
             self._credentials_rejected = err
             self._last_sign_in_error = err
             _LOGGER.error(
-                "Keenetic router %s:%s rejected the user name or password; not "
-                "signing in again until the credentials are updated",
+                "Keenetic router %s:%s rejected the sign-in (%s); not signing "
+                "in again until the credentials are updated",
                 self._host,
                 self._port,
+                err,
             )
             raise
         except KeeneticUnsupportedAuthError as err:
@@ -798,12 +879,15 @@ class KeeneticClient:
         """Sign in to the router at ``base``; return (session cookie, scheme).
 
         KeeneticOS 5.2 offers NDW4 and, on most units, still NDW2 — which
-        it then refuses even for the right password once the stored
-        password has been migrated (issue #71). So NDW4 always wins when
-        offered, and a rejected password there is final: trying NDW2 as
-        well would only add a failed login towards the router's
-        brute-force ban. NDW2 is tried after NDW4 only when NDW4 broke
-        for some other reason. Older firmware offers only NDW2.
+        it refuses even for the right password for an account it holds in
+        the new form. So NDW4 goes first when offered, and a password it
+        rejects (phase 2) is final: trying NDW2 as well would only add a
+        failed login towards the router's brute-force ban. NDW2 is tried
+        after NDW4 when NDW4 has no sign-in for the user (phase 1, before
+        anything derived from the password is sent: an account whose
+        password predates 5.2, issue #71), the way the router's own web
+        interface does it, and when NDW4 broke for another reason. Older
+        firmware offers only NDW2.
 
         ``probe`` is a GET /auth result the caller already holds.
 
@@ -842,10 +926,52 @@ class KeeneticClient:
                     cookie = await self._async_ndw2_sign_in(auth_url, headers, cookie)
                     return cookie, "NDW2"
 
+                hint = (base, self._username)
+                ndw2_refused = False
+                if hint in _NDW2_FIRST and headers.get("X-NDM-Challenge"):
+                    # This account signed in with NDW2 after NDW4 had no
+                    # sign-in for it: skip the refusal this time.
+                    try:
+                        cookie = await self._async_ndw2_sign_in(
+                            auth_url, headers, cookie
+                        )
+                        return cookie, "NDW2"
+                    except KeeneticCredentialsError:
+                        # A wrong password, or the account now has an NDW4
+                        # record (its password was set again): NDW4
+                        # decides, and drops the hint if it gets past
+                        # phase 1.
+                        ndw2_refused = True
+                    status, headers, cookie = await self._async_auth_probe(auth_url)
+                    if status not in (200, 401):
+                        raise KeeneticAuthError(
+                            f"Unexpected status during challenge GET ({status})"
+                        )
+                    offered, endpoint = ndw4.parse_offer(headers)
+                    if not offered:
+                        raise KeeneticCredentialsError(
+                            "NDW2 refused the user name or password and the "
+                            "router no longer offers NDW4"
+                        )
+
                 try:
                     cookie = await self._async_ndw4_sign_in(base, endpoint, cookie)
+                    _NDW2_FIRST.discard(hint)
                     return cookie, "NDW4"
+                except ndw4.Ndw4LoginRefusedError as err:
+                    if ndw2_refused:
+                        # Still no NDW4 record: the hint stays right, the
+                        # user name or password is wrong.
+                        raise KeeneticCredentialsError(
+                            f"NDW4 refused the user ({err}) and NDW2 refused "
+                            "the user name or password"
+                        ) from err
+                    return await self._async_ndw2_after_ndw4_refusal(
+                        auth_url, hint, err
+                    )
                 except ndw4.Ndw4CredentialsError as err:
+                    # Past phase 1, so the account has an NDW4 record.
+                    _NDW2_FIRST.discard(hint)
                     raise KeeneticCredentialsError(f"NDW4 sign-in rejected: {err}") from err
                 except ndw4.Ndw4Error as err:
                     ndw4_error = err
@@ -921,6 +1047,49 @@ class KeeneticClient:
             _auth_scheme_names(headers),
         )
         return status, headers, ndw4.session_cookie(headers)
+
+    async def _async_ndw2_after_ndw4_refusal(
+        self, auth_url: str, hint: tuple[str, str], err: Exception
+    ) -> tuple[Optional[str], str]:
+        """Sign in with NDW2 after NDW4 phase 1 refused the login.
+
+        Issue #71: on KeeneticOS 5.2 an account whose password was set
+        before 5.2 has no NDW4 record. Phase 1 refuses it before anything
+        derived from the password is sent, and NDW2 still signs it in,
+        as the router's own web interface does. A wrong user name gets
+        the same refusal; NDW2 then answers 401, which stays a password
+        verdict. A fresh GET /auth is needed: the first session cookie
+        is spent, and the challenge belongs to it.
+        """
+        status, headers, cookie = await self._async_auth_probe(auth_url)
+        if status not in (200, 401):
+            # A proxy 5xx, say: no verdict on the account.
+            raise KeeneticAuthError(
+                f"Unexpected status during challenge GET ({status})"
+            ) from err
+        if not headers.get("X-NDM-Challenge"):
+            raise KeeneticCredentialsError(
+                "The router has no NDW4 sign-in for this user and offers no "
+                "other. Check the user name; if it is right, setting this "
+                "user's password again on the router creates an NDW4 sign-in"
+            ) from err
+        _LOGGER.debug(
+            "NDW4 has no sign-in for this user on %s (%s); signing in with "
+            "NDW2 like the router's web interface",
+            auth_url,
+            err,
+        )
+        # The refusal did not depend on the password, so remember it now:
+        # a retry after a typo then skips the refusal too.
+        _NDW2_FIRST.add(hint)
+        try:
+            cookie = await self._async_ndw2_sign_in(auth_url, headers, cookie)
+        except KeeneticCredentialsError as ndw2_err:
+            raise KeeneticCredentialsError(
+                "NDW4 has no sign-in for this user and NDW2 refused the user "
+                "name or password"
+            ) from ndw2_err
+        return cookie, "NDW2"
 
     async def _async_ndw4_sign_in(
         self, base: str, endpoint: Optional[str], cookie: Optional[str]
@@ -3642,6 +3811,30 @@ class KeeneticClient:
 
         return nodes
 
+    async def async_get_mesh_member_ids(self) -> set[str]:
+        """Ids of every mesh node the router still lists (issue #86).
+
+        Unlike ``async_get_mesh_nodes``, which hides a failed read behind a
+        fallback, this raises: the answer decides whether the user may
+        delete a node's device, and "could not read" is not "gone".
+        """
+        try:
+            data = await self._rci_get("show/mws/member")
+        except KeeneticApiError as err:
+            if not _is_endpoint_missing(err):
+                raise
+            data = None
+        if data and not isinstance(data, list):
+            raise KeeneticApiError("unexpected answer to show/mws/member")
+        ids = {
+            str(member["cid"])
+            for member in data or []
+            if isinstance(member, dict) and member.get("cid")
+        }
+        # Without a Wi-Fi System controller, nodes are known by their MAC.
+        ids.update(str(n["id"]) for n in await self._get_mesh_nodes_from_clients())
+        return ids
+
     async def async_reboot_mesh_node(self, cid: str) -> None:
         """Reboot a specific mesh/extender node by CID (component ID).
 
@@ -4559,6 +4752,76 @@ class KeeneticClient:
         cmd = f"ip hotspot wake {safe_mac}"
         _LOGGER.debug("Sending Wake-on-LAN packet to client %s", mac_clean)
         await self._rci_parse(cmd)
+
+    def request_modem_temperature(self, iface_id: str, wanted: bool) -> None:
+        """Ask for (or stop) temperature readings of one modem.
+
+        Called by the temperature sensor while it is enabled, so nobody
+        who does not use it has AT commands sent to their modem.
+        """
+        if wanted:
+            self._modem_temp_wanted.add(iface_id)
+        else:
+            self._modem_temp_wanted.discard(iface_id)
+
+    async def async_get_modem_temperatures(
+        self, interfaces: Any
+    ) -> Dict[str, Dict[str, float]]:
+        """Readings of Quectel modems whose router does not report one.
+
+        Issue #87: Keenetic talks to QMI modems over a binary protocol
+        that has no temperature, so ``show interface`` lacks the field. The
+        documented way is the modem's own read-only query::
+
+            interface UsbQmi0 tty send AT+QTEMP
+            {"tty-out": ["AT+QTEMP", "+QTEMP: 29,29,29", "OK"], ...}
+
+        Returns {interface id: {sensor name: Celsius}}. Never raises: a
+        modem that does not answer just has no reading, and is left alone
+        for a while.
+        """
+        out: Dict[str, Dict[str, float]] = {}
+        if not self._modem_temp_wanted:
+            return out
+        now = asyncio.get_running_loop().time()
+        for iface in self._normalize_interfaces(interfaces):
+            iface_id = str(iface.get("id") or "")
+            if iface_id not in self._modem_temp_wanted:
+                continue
+            mobile = iface.get("mobile")
+            reported = iface.get("temperature")
+            if reported in (None, "") and isinstance(mobile, dict):
+                reported = mobile.get("temperature")
+            if reported not in (None, "") or not _is_quectel_modem(iface):
+                continue
+            next_at, readings = self._modem_temps.get(iface_id, (0.0, {}))
+            if now >= next_at:
+                readings = await self._async_read_quectel_temperature(iface_id)
+                self._modem_temps[iface_id] = (
+                    now
+                    + (_MODEM_TEMP_POLL_SECONDS if readings else _MODEM_TEMP_RETRY_SECONDS),
+                    readings,
+                )
+            if readings:
+                out[iface_id] = readings
+        return out
+
+    async def _async_read_quectel_temperature(self, iface_id: str) -> Dict[str, float]:
+        try:
+            safe_id = _validate_cli_arg(iface_id, "interface id")
+            async with asyncio.timeout(_MODEM_TEMP_TIMEOUT_SECONDS):
+                result = await self._rci_parse(f"interface {safe_id} tty send AT+QTEMP")
+        except (KeeneticApiError, aiohttp.ClientError, TimeoutError, ValueError) as err:
+            _LOGGER.debug("No modem temperature from %s: %s", iface_id, describe_error(err))
+            return {}
+        readings = _parse_qtemp(_tty_lines(result))
+        if not readings:
+            _LOGGER.debug(
+                "No modem temperature from %s: %s",
+                iface_id,
+                self._rci_error_message(result) or "no +QTEMP in the answer",
+            )
+        return readings
 
     async def async_get_lte_data_usage(self) -> Dict[str, Dict[str, Any]]:
         """Get traffic-counter (data usage / monthly quota) for LTE WANs.
