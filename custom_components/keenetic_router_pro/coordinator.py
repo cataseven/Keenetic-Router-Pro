@@ -319,6 +319,7 @@ class KeeneticCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             wan_interfaces,
             traffic_stats,
             port_info,
+            modem_temps,
         ) = await asyncio.gather(
             _bounded(self.client.async_get_wifi_networks, interfaces=interfaces),
             _bounded(self.client.async_get_wireguard_status, interfaces=interfaces),
@@ -327,6 +328,9 @@ class KeeneticCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _bounded(self.client.async_get_wan_interfaces, interfaces=interfaces),
             _bounded(self.client.async_get_traffic_stats, interfaces=interfaces),
             _bounded(self.client.async_get_port_info, interfaces=interfaces),
+            # Issue #87: AT+QTEMP, only for enabled sensors of Quectel
+            # modems the router reports no temperature for; every 2 min.
+            _bounded(self.client.async_get_modem_temperatures, interfaces),
             return_exceptions=True,
         )
  
@@ -345,6 +349,11 @@ class KeeneticCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         traffic_stats = _ok("traffic_stats", traffic_stats, {})
         # async_get_port_info returns a list of port dicts.
         port_info = _ok("port_info", port_info, [])
+        modem_temps = _ok("modem_temperatures", modem_temps, {}, silent=True)
+        for wan in wan_interfaces:
+            # On the WAN row, so a changed reading counts as a change there.
+            if readings := modem_temps.get(wan.get("id")):
+                wan["modem_temperatures"] = readings
 
         # Emit a single aggregated warning per tick for any non-critical
         # fetches that fell back to defaults. Keeping this above debug
