@@ -286,8 +286,9 @@ def _argon2id(password: bytes, salt: bytes, iterations: int, memory_kib: int) ->
         from argon2.low_level import Type, hash_secret_raw
     except ImportError as err:
         raise Ndw4BackendError(
-            "no Argon2id implementation available — needs the 'cryptography' "
-            "package (44+, OpenSSL 3.2+) or 'argon2-cffi'"
+            "no Argon2id implementation available — needs Home Assistant "
+            "2025.1 or newer ('cryptography' 44+, OpenSSL 3.2+) or the "
+            "'argon2-cffi' package"
         ) from err
     return hash_secret_raw(
         secret=password,

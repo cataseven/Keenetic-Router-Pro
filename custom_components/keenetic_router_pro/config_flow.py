@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+import inspect
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import voluptuous as vol
@@ -18,8 +19,13 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import selector
-from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 from homeassistant.helpers.device_registry import format_mac
+
+if TYPE_CHECKING:
+    # An annotation only. The module exists since HA 2025.2; importing it
+    # at run time kept the config flow from loading on anything older
+    # (issue #88).
+    from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 
 import logging
 
@@ -55,6 +61,14 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(f"custom_components.{DOMAIN}.config_flow")
+
+# HA 2024.11 added ``data_updates`` to this helper; the helper itself came
+# with 2024.2 (issue #88). Feature detection, like ``via_device_id`` in utils.
+_HAS_DATA_UPDATES: bool = "data_updates" in inspect.signature(
+    getattr(
+        config_entries.ConfigFlow, "async_update_reload_and_abort", lambda: None
+    )
+).parameters
 
 
 def _clean_host(value: Any) -> str:
@@ -455,6 +469,32 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             _LOGGER.exception("Unexpected error during connection test")
             return "unknown"
 
+    def _async_update_entry_and_abort(
+        self,
+        entry: config_entries.ConfigEntry,
+        reason: str,
+        data_updates: dict[str, Any],
+    ) -> FlowResult:
+        """Merge ``data_updates`` into the entry, reload it, end the flow."""
+        if _HAS_DATA_UPDATES:
+            # Picks the abort reason from the flow's source by itself.
+            return self.async_update_reload_and_abort(
+                entry, data_updates=data_updates
+            )
+        # A loaded entry's update listener reloads it on a change. An entry
+        # whose setup failed has no listener, and unchanged data calls none.
+        # Looked up first: the listener may run, and unload the entry, inside
+        # async_update_entry.
+        has_listener = bool(entry.update_listeners)
+        changed = self.hass.config_entries.async_update_entry(
+            entry, data={**entry.data, **data_updates}
+        )
+        if not (changed and has_listener):
+            self.hass.async_create_task(
+                self.hass.config_entries.async_reload(entry.entry_id)
+            )
+        return self.async_abort(reason=reason)
+
     # ====================================================================
     # Reauth flow — triggered automatically by HA when the integration
     # raises ConfigEntryAuthFailed (typically because the router
@@ -505,9 +545,10 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     # gracefully rather than crash if HA's flow state
                     # has been garbage-collected.
                     return self.async_abort(reason="reauth_unknown_entry")
-                return self.async_update_reload_and_abort(
+                return self._async_update_entry_and_abort(
                     entry,
-                    data_updates={
+                    "reauth_successful",
+                    {
                         CONF_USERNAME: user_input[CONF_USERNAME],
                         CONF_PASSWORD: user_input[CONF_PASSWORD],
                         CONF_USE_CHALLENGE_AUTH: candidate[
@@ -591,9 +632,10 @@ class KeeneticRouterProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
                 if entry is None:
                     return self.async_abort(reason="reconfigure_unknown_entry")
-                return self.async_update_reload_and_abort(
+                return self._async_update_entry_and_abort(
                     entry,
-                    data_updates={
+                    "reconfigure_successful",
+                    {
                         CONF_HOST: user_input[CONF_HOST],
                         CONF_PORT: user_input[CONF_PORT],
                         CONF_USERNAME: user_input[CONF_USERNAME],

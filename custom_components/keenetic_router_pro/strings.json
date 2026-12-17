@@ -23,7 +23,7 @@
     },
     "error": {
       "invalid_auth": "Invalid authentication credentials",
-      "ndw4_unsupported": "The router requires the new KeeneticOS 5.2 sign-in (NDW4) and it could not be completed. Your password may well be correct — please enable debug logging and report it on GitHub issue #71.",
+      "ndw4_unsupported": "The router requires the new KeeneticOS 5.2 sign-in (NDW4) and it could not be completed. This sign-in needs Home Assistant 2025.1 or newer. If you already have that, your password may well be correct — please enable debug logging and report it on GitHub issue #71.",
       "rci_local_port": "This port leads to the router's internal API (the old 100 → 79 forwarding rule), not to its web interface. Use the router's web port, usually 80.",
       "cannot_connect": "Cannot connect to router",
       "unknown": "Unknown error occurred"
