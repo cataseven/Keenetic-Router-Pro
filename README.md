@@ -507,7 +507,7 @@ automation:
 
 ## 🔧 Requirements
 
-* Home Assistant 2024.1.0 or newer
+* Home Assistant 2024.1.0 or newer. Accounts that KeeneticOS 5.2 signs in only with its new NDW4 method need Home Assistant 2025.1 or newer
 * Keenetic router (NDMS 3.x / 4.x / KeeneticOS 5.x, including 5.2)
 * Web management interface must be enabled on the router
 
