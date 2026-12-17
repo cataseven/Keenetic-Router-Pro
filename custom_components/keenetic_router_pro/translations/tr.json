@@ -231,6 +231,18 @@
     }
   },
   "exceptions": {
+    "device_is_router": {
+      "message": "Bu, router'ın kendisi. Kaldırmak için entegrasyon girişini silin"
+    },
+    "device_still_tracked": {
+      "message": "Bu cihaz hâlâ takip ediliyor. Yapılandır bölümünde takip edilen cihazlardan çıkarın; buradan da silinir"
+    },
+    "device_still_on_router": {
+      "message": "Bu bağlantı veya mesh düğümü router'da hâlâ var, silinse de geri gelir. Önce router'da silin ya da cihazı burada devre dışı bırakın"
+    },
+    "device_check_failed": {
+      "message": "Bu bağlantının veya mesh düğümünün router'da hâlâ olup olmadığı sorulamadı ({error}). Entegrasyon bağlıyken yeniden deneyin"
+    },
     "entry_not_loaded": {
       "message": "Seçilen Keenetic Router Pro girişi yüklü değil"
     },
