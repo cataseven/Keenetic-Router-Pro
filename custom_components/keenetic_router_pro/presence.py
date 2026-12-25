@@ -2,15 +2,18 @@
 
 They go into deep sleep and then ignore ping, so ping makes them flap. The
 router keeps listing a phone as connected for about ten minutes after it
-left. What does work: the Wi-Fi chip answers ARP even while the phone sleeps.
+left. Its ``last-seen`` time tells more: a sleeping iPhone is heard at least
+every 25 seconds (99.8 % of 29,882 samples of one phone).
 
-So these clients are asked over ARP every few seconds and are away once they
-have given no sign of life for APPLE_AWAY_AFTER seconds. A sign of life is an
-ARP packet or a ping answer from the phone, or the router having seen it.
+So a client is away once it has given no sign of life for APPLE_AWAY_AFTER
+seconds. A sign of life is an ARP packet or a ping answer from the phone, or
+the router having seen it. Before anybody is called away the router is asked
+once more, because its last regular poll may be ten seconds old.
 
-ARP only works when Home Assistant is on the phone's own network and may open
-a raw socket. Otherwise the router's ``last-seen`` alone decides. Home
-Assistant needs no extra package for either.
+ARP cannot decide this alone: asleep, a phone answered one question in three
+and was silent for up to 31 seconds (v2.3 used 15 s and flapped). It is what
+notices a return at once. It only works when Home Assistant is on the phone's
+own network and may open a raw socket; no extra package is needed.
 """
 from __future__ import annotations
 
@@ -29,18 +32,17 @@ _LOGGER = logging.getLogger(__name__)
 
 APPLE_KEYWORDS = ("apple", "iphone", "ipad")
 
-# Away this long after the last sign of life, if the phone answers ARP.
-APPLE_AWAY_AFTER = 15
-# ... and only if at least this many questions in a row stayed unanswered, so
-# a busy Home Assistant that asked nothing does not send anyone away.
-APPLE_MIN_MISSED = 3
-# Without ARP. The router refreshes ``last-seen`` of a sleeping iPhone every
-# 25 s at the latest (99.8 % of 29,882 samples), so 15 s is impossible here.
-ROUTER_AWAY_AFTER = 30
+# Away this long after the last sign of life. Must stay above 25 s, see above,
+# plus one for the router rounding down and one for the way.
+APPLE_AWAY_AFTER = 28
+# The same when the router did not answer the question before that.
+APPLE_AWAY_UNCONFIRMED = 45
 
 ARP_INTERVAL = 3
 # Somebody went quiet: ask every second until they answer or are away.
 ARP_INTERVAL_QUIET = 1
+# At most this often is the router asked in between its regular polls.
+ROUTER_INTERVAL = 2
 
 _ETH_P_ARP = 0x0806
 _ARPHRD_ETHER = 1
@@ -59,10 +61,12 @@ def _mac_bytes(mac: str) -> bytes:
     return bytes.fromhex(mac.replace(":", "").replace("-", ""))
 
 
-def build_arp_request(src_mac: bytes, src_ip: str, target_ip: str) -> bytes:
-    """Ethernet broadcast: who has target_ip? tell src_ip."""
+def build_arp_request(
+    src_mac: bytes, src_ip: str, target_ip: str, to_mac: bytes = b"\xff" * 6
+) -> bytes:
+    """Who has target_ip? tell src_ip. To everybody unless to_mac is given."""
     return (
-        b"\xff" * 6 + src_mac + struct.pack("!H", _ETH_P_ARP)
+        to_mac + src_mac + struct.pack("!H", _ETH_P_ARP)
         + struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1)
         + src_mac + socket.inet_aton(src_ip)
         + b"\x00" * 6 + socket.inet_aton(target_ip)
@@ -162,8 +166,15 @@ class ArpWatcher:
             raise
         return sock
 
-    async def async_ask(self, targets: dict[str, str]) -> set[str]:
-        """Ask for {mac: ip}; return the MACs a question was sent for."""
+    async def async_ask(
+        self, targets: dict[str, str], direct: bool = False
+    ) -> set[str]:
+        """Ask for {mac: ip}; return the MACs a question was sent for.
+
+        ``direct`` addresses the phone itself instead of everybody. An
+        access point keeps such a frame until the phone wakes up for it, but
+        only a broadcast finds one that moved to another mesh node.
+        """
         if self.unavailable or not targets:
             return set()
         try:
@@ -197,7 +208,12 @@ class ArpWatcher:
             if sock is None:
                 continue
             try:
-                sock.send(build_arp_request(sock.getsockname()[4], source, ip))
+                sock.send(
+                    build_arp_request(
+                        sock.getsockname()[4], source, ip,
+                        *([_mac_bytes(mac)] if direct else []),
+                    )
+                )
             except OSError as err:
                 _LOGGER.debug("ARP request on %s failed: %s", interface, err)
                 self._close(interface)
@@ -266,10 +282,11 @@ class ApplePresence:
         }
         self._arp = ArpWatcher(hass, self._handle_arp)
         self._answers_arp: set[str] = set()
-        self._missed: dict[str, int] = {}
         self._sign: dict[str, tuple[float, str]] = {}
-        self._router: dict[str, bool] = {}
-        self._reported: dict[str, bool] = {}
+        # The verdict. Coming home is immediate, leaving is decided in _run.
+        self._home: dict[str, bool] = {}
+        self._router_asked = 0.0
+        self._direct = False
         self._listeners: dict[str, Callable[[], None]] = {}
         self._unsubscribe: list[Callable[[], None]] = []
         self._task: asyncio.Task | None = None
@@ -326,18 +343,12 @@ class ApplePresence:
 
     def is_home(self, mac: str) -> bool:
         """Is this client connected to the network?"""
-        if self._age(mac) < APPLE_AWAY_AFTER:
-            return True
-        if mac in self._answers_arp and self._missed.get(mac, 0) >= APPLE_MIN_MISSED:
-            return False
-        # ARP cannot tell, so the router's word counts.
-        return self._router.get(mac, False)
+        return self._home.get(mac, False)
 
     def source(self, mac: str) -> str:
-        """What says that the client is home."""
-        if self._age(mac) < APPLE_AWAY_AFTER:
-            return self._sign[mac][1]
-        return "router" if self.is_home(mac) else "unreachable"
+        """What gave the last sign of life."""
+        sign = self._sign.get(mac)
+        return sign[1] if sign and self.is_home(mac) else "unreachable"
 
     def _age(self, mac: str) -> float:
         sign = self._sign.get(mac)
@@ -345,10 +356,29 @@ class ApplePresence:
 
     # -- signs of life -------------------------------------------------
 
+    @callback
     def _seen(self, mac: str, when: float, source: str) -> None:
+        silence = self._age(mac)
         sign = self._sign.get(mac)
         if sign is None or when > sign[0]:
             self._sign[mac] = (when, source)
+            if silence > 10 and sign is not None:
+                _LOGGER.debug(
+                    "%s: %s after %.1f s without a sign of life (last ARP question: %s)",
+                    self._labels.get(mac), source, silence,
+                    "direct" if self._direct else "broadcast",
+                )
+        if self._age(mac) < APPLE_AWAY_AFTER:
+            self._set_home(mac, True)
+
+    @callback
+    def _set_home(self, mac: str, home: bool) -> None:
+        """Keep the verdict; tell the entity when it changed."""
+        if self._home.get(mac) == home:
+            return
+        self._home[mac] = home
+        if update := self._listeners.get(mac):
+            update()
 
     def _remember_ip(self, mac: str, ip: Any) -> None:
         # The last good address stays: the router blanks it when the phone
@@ -365,9 +395,7 @@ class ApplePresence:
         if mac not in self._apple:
             return
         self._answers_arp.add(mac)
-        self._missed[mac] = 0
         self._seen(mac, self._hass.loop.time(), "arp")
-        self._report(mac)
 
     @callback
     def _handle_ping(self) -> None:
@@ -377,7 +405,6 @@ class ApplePresence:
         for mac, answered in (self._ping_coordinator.data or {}).items():
             if answered and mac in self._apple:
                 self._seen(mac, now, "ping")
-                self._report(mac)
 
     @callback
     def _handle_router(self) -> None:
@@ -385,10 +412,19 @@ class ApplePresence:
         # must not count as news.
         if not self._coordinator.last_update_success:
             return
+        self._take_rows((self._coordinator.data or {}).get("clients") or [])
+        if self._apple and self._task is None:
+            self._task = self._hass.async_create_background_task(
+                self._run(), "keenetic_router_pro iPhone presence"
+            )
+
+    @callback
+    def _take_rows(self, clients: list[Any]) -> None:
+        """Signs of life in the router's client list."""
         now = self._hass.loop.time()
         rows = {
             str(row.get("mac") or "").lower(): row
-            for row in (self._coordinator.data or {}).get("clients") or []
+            for row in clients
             if isinstance(row, dict)
         }
         for mac, label in self._labels.items():
@@ -398,24 +434,20 @@ class ApplePresence:
                 if not is_apple_name(label, row.get("name"), row.get("hostname")):
                     continue
                 self._apple.add(mac)
-            connected = self._row_connected(row)
+            if not self._row_connected(row):
+                continue
             try:
-                last_seen: float | None = max(0.0, float(row["last-seen"]))
+                last_seen = max(0.0, float(row["last-seen"]))
             except (KeyError, TypeError, ValueError):
-                last_seen = None
-            home = connected and (last_seen is None or last_seen <= ROUTER_AWAY_AFTER)
-            self._router[mac] = home
-            if home and mac not in self._sign:
-                # First look after a start: give ARP a moment to answer.
+                # Not every firmware may tell; then "connected" has to do.
                 self._seen(mac, now, "router")
-            elif connected and last_seen is not None:
+                continue
+            if mac not in self._sign and last_seen < APPLE_AWAY_AFTER:
+                # First look after a start: allow one full round.
+                self._seen(mac, now, "router")
+            else:
                 # The router rounds down to whole seconds.
                 self._seen(mac, now - last_seen - 1, "router")
-            self._report(mac)
-        if self._apple and self._task is None:
-            self._task = self._hass.async_create_background_task(
-                self._run(), "keenetic_router_pro iPhone presence"
-            )
 
     @staticmethod
     def _row_connected(row: dict[str, Any]) -> bool:
@@ -436,34 +468,69 @@ class ApplePresence:
     async def _run(self) -> None:
         while True:
             try:
-                asked = await self._arp.async_ask(
-                    {mac: self._ips[mac] for mac in self._apple if mac in self._ips}
+                await self._decide()
+                self._direct = not self._direct
+                await self._arp.async_ask(
+                    {mac: self._ips[mac] for mac in self._apple if mac in self._ips},
+                    self._direct,
                 )
             except Exception:  # noqa: BLE001 - presence must not stop for good
-                _LOGGER.debug("Asking over ARP failed", exc_info=True)
-                asked = set()
-            # Whoever was not asked starts at 0 again: then the router decides.
-            self._missed = {mac: self._missed.get(mac, 0) + 1 for mac in asked}
-            for mac in list(self._apple):
-                self._report(mac)
+                _LOGGER.debug("Presence check failed", exc_info=True)
             await asyncio.sleep(self._pause())
+
+    async def _decide(self) -> None:
+        """Send clients away whose time is up, after asking the router."""
+        silent = self._silent()
+        if not silent:
+            return
+        answered = False
+        if self._coordinator.client.cloud_mode:
+            # Every request counts there: the regular poll has to do. It is
+            # news only when it comes, so its verdict holds until the next.
+            answered = True
+            silent = [mac for mac in silent if not self._polled_home(mac)]
+        elif self._hass.loop.time() - self._router_asked >= ROUTER_INTERVAL:
+            self._router_asked = self._hass.loop.time()
+            # Swallows errors and returns an empty list then.
+            clients = await self._coordinator.client.async_get_clients()
+            answered = bool(clients)
+            self._take_rows(clients)
+            silent = self._silent()
+        for mac in silent:
+            if answered or self._age(mac) >= APPLE_AWAY_UNCONFIRMED:
+                _LOGGER.debug(
+                    "%s: away, no sign of life for %.1f s",
+                    self._labels.get(mac), self._age(mac),
+                )
+                self._set_home(mac, False)
+
+    def _silent(self) -> list[str]:
+        """Clients at home whose time is up."""
+        return [
+            mac for mac in self._apple
+            if self._home.get(mac, True) and self._age(mac) >= APPLE_AWAY_AFTER
+        ]
+
+    def _polled_home(self, mac: str) -> bool:
+        """Did the router see the client shortly before its last good poll?"""
+        for row in (self._coordinator.data or {}).get("clients") or []:
+            if isinstance(row, dict) and str(row.get("mac") or "").lower() == mac:
+                try:
+                    recent = float(row["last-seen"]) < APPLE_AWAY_AFTER
+                except (KeyError, TypeError, ValueError):
+                    recent = True
+                return recent and self._row_connected(row)
+        return False
 
     def _pause(self) -> float:
         """Until the next question, or until somebody's time is up."""
         pause: float = ARP_INTERVAL
-        for age in map(self._age, self._apple):
+        for mac in self._apple:
+            if not self._home.get(mac):
+                continue
+            age = self._age(mac)
+            if age > ARP_INTERVAL:
+                pause = min(pause, ARP_INTERVAL_QUIET)
             if age < APPLE_AWAY_AFTER:
                 pause = min(pause, APPLE_AWAY_AFTER - age)
-                if age > ARP_INTERVAL:
-                    pause = min(pause, ARP_INTERVAL_QUIET)
         return max(0.05, pause)
-
-    @callback
-    def _report(self, mac: str) -> None:
-        """Tell the entity, but only when the verdict changed."""
-        home = self.is_home(mac)
-        if self._reported.get(mac) == home:
-            return
-        self._reported[mac] = home
-        if update := self._listeners.get(mac):
-            update()
