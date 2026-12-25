@@ -7,6 +7,11 @@ DEFAULT_PORT = 80
 DEFAULT_SSL = False
 FAST_SCAN_INTERVAL = 10
 SLOW_SCAN_INTERVAL = 60
+# ``show log`` for the IPsec diagnostics. While it runs, the router answers
+# nothing else (7.5 s measured on a KN-1810), so: rarely, in the background,
+# and not while Home Assistant starts.
+IPSEC_DIAGNOSTIC_INTERVAL = 300
+IPSEC_DIAGNOSTIC_FIRST_DELAY = 60
 
 # --- Cloud KeenDNS hardening (issue #43 follow-up) --------------------
 # When a router is reached through KeenDNS *cloud* mode
@@ -62,6 +67,7 @@ CONF_PING_INTERVAL = "ping_interval"
 DATA_CLIENT = "client"
 DATA_COORDINATOR = "coordinator"
 DATA_PING_COORDINATOR = "ping_coordinator"
+DATA_APPLE_PRESENCE = "apple_presence"
 CONF_TRACKED_CLIENTS = "tracked_clients"
 CONF_USE_CHALLENGE_AUTH = "use_challenge_auth"
 EVENT_NEW_DEVICE = f"{DOMAIN}_new_device"

@@ -11,7 +11,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN, DATA_COORDINATOR
 from .coordinator import KeeneticCoordinator
-from .entity import MeshEntity, ControllerEntity, WanEntity, CryptoMapEntity
+from .entity import (
+    ControllerEntity,
+    CryptoMapEntity,
+    MeshEntity,
+    WanEntity,
+    controller_firmware,
+)
 from .utils import vpn_label, vpn_prefix
 
 
@@ -410,22 +416,8 @@ class KeeneticControllerUpdateSensor(ControllerEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool:
         """Return True if firmware update is available for controller."""
-        system = self.coordinator.data.get("system", {}) or {}
-        
-        current = system.get("title") or system.get("release")
-        available = system.get("fw-available") or system.get("release-available")
-        
-        if not available or not current:
-            return False
-        
-        if available == current:
-            return False
-        
-        channel = system.get("fw-update-sandbox") or system.get("sandbox", "stable")
-        if channel != "stable":
-            return False
-        
-        return True
+        _, offered = controller_firmware(self.coordinator.data.get("system") or {})
+        return offered is not None
 
     @property
     def icon(self) -> str:

@@ -16,6 +16,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import (
     DOMAIN,
+    DATA_APPLE_PRESENCE,
     DATA_COORDINATOR,
     DATA_PING_COORDINATOR,
     CONF_TRACKED_CLIENTS,
@@ -24,6 +25,7 @@ from .const import (
 )
 from .coordinator import KeeneticCoordinator, KeeneticPingCoordinator
 from .entity import ClientEntity
+from .presence import ApplePresence
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -78,6 +80,7 @@ async def async_setup_entry(
                 label=label,
                 initial_ip=client_info.get("ip"),
                 link_state_fallback=link_state_fallback,
+                apple_presence=data.get(DATA_APPLE_PRESENCE),
             )
         )
 
@@ -147,6 +150,7 @@ class KeeneticClientTracker(ClientEntity, ScannerEntity):
         label: str,
         initial_ip: str | None = None,
         link_state_fallback: bool = DEFAULT_LINK_STATE_FALLBACK,
+        apple_presence: ApplePresence | None = None,
     ) -> None:
         ClientEntity.__init__(
             self, 
@@ -171,6 +175,7 @@ class KeeneticClientTracker(ClientEntity, ScannerEntity):
         # cross-subnet case without changing behaviour for users on a
         # flat LAN (the fallback only triggers AFTER ICMP fails).
         self._link_state_fallback = link_state_fallback
+        self._apple_presence = apple_presence
         self._attr_name = label
 
     async def async_added_to_hass(self) -> None:
@@ -190,6 +195,12 @@ class KeeneticClientTracker(ClientEntity, ScannerEntity):
                 self._handle_ping_update
             )
         )
+        if self._apple_presence is not None:
+            self.async_on_remove(
+                self._apple_presence.async_add_listener(
+                    self._mac, self.async_write_ha_state
+                )
+            )
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -259,9 +270,10 @@ class KeeneticClientTracker(ClientEntity, ScannerEntity):
 
     @property
     def _is_apple_device(self) -> bool:
-        name = self._label or ""
-        name_lower = name.lower()
-        return any(kw in name_lower for kw in ("apple", "iphone", "ipad"))
+        """Going by the saved name, the router's name or the host name."""
+        return self._apple_presence is not None and self._apple_presence.is_apple(
+            self._mac
+        )
 
     def _router_says_connected(self) -> bool:
         """Return True if the router's client table says we're online.
@@ -287,11 +299,8 @@ class KeeneticClientTracker(ClientEntity, ScannerEntity):
     @property
     def is_connected(self) -> bool:
         if self._is_apple_device:
-            # Apple devices sleep aggressively and stop answering ICMP
-            # while otherwise online — router link/active state is the only reliable
-            # signal for them. In Keenetic Mesh systems with extenders (e.g. Buddy),
-            # clients connected to extenders report active=True while link is None/empty.
-            return self._router_says_connected()
+            # They stop answering ping in deep sleep, see presence.py.
+            return self._apple_presence.is_home(self._mac)
 
         # Non-Apple devices: ICMP is the primary signal. If a device
         # answers ICMP, it's definitively online — no need to consult
@@ -325,7 +334,8 @@ class KeeneticClientTracker(ClientEntity, ScannerEntity):
         # operator can debug border cases (especially cross-subnet
         # devices where the answer comes from the fallback rather than
         # ICMP). ``presence_source`` is one of:
-        #   "link_state" — Apple device, only link consulted
+        #   Apple devices: "arp", "ping" or "router", whichever saw the
+        #   device last, or "unreachable"
         #   "ping"       — ICMP succeeded, conclusive
         #   "router_link"— ICMP failed, router fallback engaged
         #   "icmp_only"  — ICMP failed, fallback disabled → away
@@ -333,8 +343,10 @@ class KeeneticClientTracker(ClientEntity, ScannerEntity):
         if self._is_apple_device:
             client_link = (client or {}).get("link", "unknown")
             tracking_info: dict[str, Any] = {
-                "tracking_method": "link_state",
-                "presence_source": "link_state",
+                "tracking_method": (
+                    "arp" if self._apple_presence.uses_arp(self._mac) else "link_state"
+                ),
+                "presence_source": self._apple_presence.source(self._mac),
                 "link_status": client_link,
                 "router_active": (client or {}).get("active"),
             }

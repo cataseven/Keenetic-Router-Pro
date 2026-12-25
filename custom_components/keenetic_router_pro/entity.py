@@ -14,6 +14,23 @@ from .utils import (
 )
 
 
+def controller_firmware(system: Dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """Installed firmware of the main router and the one it offers, if any.
+
+    One rule for the update entity and the "Update Available" sensor. The
+    router checks the update channel selected on it, so its answer counts for
+    every channel; the sensor used to ignore all but "stable" (issue #91).
+    """
+    installed = system.get("title") or system.get("release")
+    offered = system.get("fw-available") or system.get("release-available")
+    if not installed or not offered or offered == installed:
+        return installed, None
+    says = system.get("fw-update-available")
+    if says is not None and not says:
+        return installed, None
+    return installed, offered
+
+
 def _entity_fingerprint(
     data: Optional[Dict[str, Any]],
     ignore: frozenset,

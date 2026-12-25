@@ -126,6 +126,8 @@ _PORT_FORWARD_POLL_SECONDS = 60.0
 # line an hour instead of 360.
 _ABSENT_RECHECK_SECONDS = 3600.0
 _PORT_FORWARD_RETRY_SECONDS = 30.0
+# How many per-interface traffic counters to ask for at the same time.
+_INTERFACE_STAT_CONCURRENCY = 4
 # Modem temperature over an AT command (issue #87): how often to ask, how long
 # to wait after no usable answer, and how long one answer may take.
 _MODEM_TEMP_POLL_SECONDS = 120.0
@@ -3676,7 +3678,9 @@ class KeeneticClient:
                 self._port_forwards_next = 0.0
 
 
-    async def async_get_mesh_nodes(self) -> List[Dict[str, Any]]:
+    async def async_get_mesh_nodes(
+        self, clients: List[Dict[str, Any]] | None = None
+    ) -> List[Dict[str, Any]]:
         """Get mesh/extender nodes status from mws/member endpoint.
 
         Bu endpoint tüm mesh üyelerini detaylı bilgileriyle döndürür.
@@ -3696,7 +3700,7 @@ class KeeneticClient:
 
         # 1) Önce fallback ile "evde extender var mı?" tespit et
         try:
-            fallback_nodes = await self._get_mesh_nodes_from_clients()
+            fallback_nodes = await self._get_mesh_nodes_from_clients(clients)
         except Exception:
             fallback_nodes = []
 
@@ -3780,9 +3784,12 @@ class KeeneticClient:
 
         return nodes
 
-    async def _get_mesh_nodes_from_clients(self) -> List[Dict[str, Any]]:
+    async def _get_mesh_nodes_from_clients(
+        self, clients: List[Dict[str, Any]] | None = None
+    ) -> List[Dict[str, Any]]:
         """Fallback: Get mesh nodes from client list if mws/member fails."""
-        clients = await self.async_get_clients()
+        if clients is None:
+            clients = await self.async_get_clients()
         nodes: List[Dict[str, Any]] = []
 
         for client in clients:
@@ -4047,15 +4054,19 @@ class KeeneticClient:
 
         return stats
 
-    async def async_get_all_interface_stats(self) -> Dict[str, Dict[str, Any]]:
+    async def async_get_all_interface_stats(
+        self, interfaces: Dict[str, Any] | None = None
+    ) -> Dict[str, Dict[str, Any]]:
         """Get traffic statistics for all interfaces.
 
         Returns dict mapping interface name to stats (rxbytes, txbytes, etc.)
         """
-        interfaces = await self.async_get_interfaces()
+        if interfaces is None:
+            interfaces = await self.async_get_interfaces()
         iface_list = self._normalize_interfaces(interfaces)
 
         all_stats: Dict[str, Dict[str, Any]] = {}
+        wanted: List[tuple[str, str, Dict[str, Any]]] = []
 
         for iface in iface_list:
             iface_name = iface.get("id") or iface.get("interface-name")
@@ -4076,17 +4087,30 @@ class KeeneticClient:
             if iface_type in ("bridge", "vlan", "accesspoint") and not is_uplink:
                 continue
 
-            try:
-                stats = await self.async_get_interface_stat(iface_name)
-                if stats:
-                    # Добавляем информацию об интерфейсе
-                    stats["interface_name"] = iface_name
-                    stats["interface_type"] = iface_type
-                    stats["link"] = iface.get("link")
-                    stats["state"] = iface.get("state")
-                    all_stats[iface_name] = stats
-            except Exception as err:
-                _LOGGER.debug("Failed to get stats for %s: %s", iface_name, err)
+            wanted.append((iface_name, iface_type, iface))
+
+        # A few at a time: one by one, 20-30 round trips add up on a remote
+        # router.
+        sem = asyncio.Semaphore(_INTERFACE_STAT_CONCURRENCY)
+
+        async def _fetch(name: str) -> Dict[str, Any]:
+            async with sem:
+                return await self.async_get_interface_stat(name)
+
+        results = await asyncio.gather(
+            *(_fetch(name) for name, _type, _iface in wanted),
+            return_exceptions=True,
+        )
+        for (iface_name, iface_type, iface), stats in zip(wanted, results):
+            if isinstance(stats, BaseException):
+                _LOGGER.debug("Failed to get stats for %s: %s", iface_name, stats)
+            elif stats:
+                # Добавляем информацию об интерфейсе
+                stats["interface_name"] = iface_name
+                stats["interface_type"] = iface_type
+                stats["link"] = iface.get("link")
+                stats["state"] = iface.get("state")
+                all_stats[iface_name] = stats
 
         return all_stats
 
@@ -4411,12 +4435,15 @@ class KeeneticClient:
         }
 
 
-    async def async_get_client_stats(self) -> Dict[str, Any]:
+    async def async_get_client_stats(
+        self, clients: List[Dict[str, Any]] | None = None
+    ) -> Dict[str, Any]:
         """Get connected/disconnected client counts and per-AP stats.
 
         Extender/repeater cihazları client sayısından çıkarılır.
         """
-        clients = await self.async_get_clients()
+        if clients is None:
+            clients = await self.async_get_clients()
 
         connected = 0
         disconnected = 0
@@ -4823,7 +4850,9 @@ class KeeneticClient:
             )
         return readings
 
-    async def async_get_lte_data_usage(self) -> Dict[str, Dict[str, Any]]:
+    async def async_get_lte_data_usage(
+        self, interfaces: Dict[str, Any] | None = None
+    ) -> Dict[str, Dict[str, Any]]:
         """Get traffic-counter (data usage / monthly quota) for LTE WANs.
 
         Issue #47: the Keenetic web UI exposes a "Data Usage & Limit"
@@ -4873,7 +4902,8 @@ class KeeneticClient:
         # Keenetic firmware traits are stable across versions, but
         # also accept type-name and id-prefix fallbacks for older
         # firmwares where the trait array isn't populated.
-        interfaces = await self.async_get_interfaces()
+        if interfaces is None:
+            interfaces = await self.async_get_interfaces()
         if not isinstance(interfaces, dict):
             return {}
         iface_dict = interfaces.get("interface", interfaces)
@@ -4980,7 +5010,9 @@ class KeeneticClient:
 
         return results
 
-    async def async_get_lte_sim_slots(self) -> Dict[str, int]:
+    async def async_get_lte_sim_slots(
+        self, interfaces: Dict[str, Any] | None = None
+    ) -> Dict[str, int]:
         """Return the currently configured SIM slot per cellular interface.
 
         Important quirk that took a round-trip to discover: ``sim``
@@ -5005,7 +5037,8 @@ class KeeneticClient:
         # status data we already fetch every tick. Routers without
         # any LTE/USB modem return an empty list and the function
         # short-circuits without making per-interface config calls.
-        interfaces = await self.async_get_interfaces()
+        if interfaces is None:
+            interfaces = await self.async_get_interfaces()
         if not isinstance(interfaces, dict):
             return {}
         iface_dict = interfaces.get("interface", interfaces)

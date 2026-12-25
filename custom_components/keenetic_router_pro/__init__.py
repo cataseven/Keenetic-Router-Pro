@@ -47,6 +47,7 @@ from .const import (
     DATA_CLIENT,
     DATA_COORDINATOR,
     DATA_PING_COORDINATOR,
+    DATA_APPLE_PRESENCE,
     CONF_TRACKED_CLIENTS,
     CONF_USE_CHALLENGE_AUTH,
     CONF_PING_INTERVAL,
@@ -56,6 +57,7 @@ from .const import (
     CLOUD_STARTUP_JITTER_CAP,
 )
 from .coordinator import KeeneticCoordinator, KeeneticPingCoordinator
+from .presence import ApplePresence
 
 _LOGGER = logging.getLogger(__name__)
 _DATA_HTTP_SESSION = f"{DOMAIN}_http_session"
@@ -606,6 +608,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "Initial ping refresh failed (non-fatal), will retry on next cycle: %s", err
             )
 
+    # Before the platforms, so its listeners run before the entities'.
+    apple_presence = ApplePresence(
+        hass, coordinator, ping_coordinator, tracked_clients
+    )
+    entry.async_on_unload(apple_presence.async_stop)
+    apple_presence.async_start()
+
     # Issue #64: async_start may have fallen back from Basic to the
     # challenge handshake. The config flow persists that for new and
     # reconfigured entries, but an entry created before this fix would
@@ -650,6 +659,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         DATA_CLIENT: client,
         DATA_COORDINATOR: coordinator,
         DATA_PING_COORDINATOR: ping_coordinator,
+        DATA_APPLE_PRESENCE: apple_presence,
         DATA_DELETED_SUB_DEVICES: set(),
     }
 
@@ -675,6 +685,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(
         coordinator.async_add_listener(_async_revive_deleted_sub_devices)
     )
+    entry.async_on_unload(coordinator.async_cancel_ipsec_diagnostics)
 
     @callback
     def _async_handle_new_device() -> None:

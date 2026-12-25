@@ -16,6 +16,8 @@ from .const import (
     DOMAIN,
     FAST_SCAN_INTERVAL,
     CLOUD_SCAN_INTERVAL,
+    IPSEC_DIAGNOSTIC_FIRST_DELAY,
+    IPSEC_DIAGNOSTIC_INTERVAL,
     PING_SCAN_INTERVAL,
     DEFAULT_PING_INTERVAL,
 )
@@ -65,6 +67,42 @@ class KeeneticCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # async_setup_entry before platforms are forwarded, so every
         # sub-device entity can link itself with ``via_device_id``.
         self.main_device_id: str | None = None
+        # Last ``show log`` scan for IPsec trouble, see below.
+        self._ipsec_diagnostics: dict[str, Any] = {}
+        self._ipsec_diagnostics_task: asyncio.Task | None = None
+        self._ipsec_diagnostics_next: float | None = None
+
+    def _schedule_ipsec_diagnostics(self, has_tunnels: bool) -> None:
+        """Scan the router log for IPsec trouble now and then.
+
+        This used to run on every poll and made each one, and the start
+        of Home Assistant, about 7.5 seconds longer: the router answers
+        no other request while it prints its log. It only serves the
+        site-to-site IPsec sensors, so without a tunnel it never runs.
+        """
+        if not has_tunnels:
+            self._ipsec_diagnostics = {}
+            return
+        now = self.hass.loop.time()
+        if self._ipsec_diagnostics_next is None:
+            self._ipsec_diagnostics_next = now + IPSEC_DIAGNOSTIC_FIRST_DELAY
+        task = self._ipsec_diagnostics_task
+        if now < self._ipsec_diagnostics_next or (task and not task.done()):
+            return
+        self._ipsec_diagnostics_next = now + IPSEC_DIAGNOSTIC_INTERVAL
+
+        async def _scan() -> None:
+            # Never raises; {} when the log cannot be read.
+            self._ipsec_diagnostics = await self.client.async_get_ipsec_diagnostics()
+
+        self._ipsec_diagnostics_task = self.hass.async_create_background_task(
+            _scan(), "keenetic_router_pro ipsec diagnostics"
+        )
+
+    def async_cancel_ipsec_diagnostics(self) -> None:
+        """Stop a running log scan when the entry is unloaded."""
+        if self._ipsec_diagnostics_task is not None:
+            self._ipsec_diagnostics_task.cancel()
 
     def _raise_if_credentials_rejected(self) -> None:
         if getattr(self.client, "credentials_rejected", False):
@@ -145,12 +183,29 @@ class KeeneticCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return default
             return value
  
+        # ---------- Stage 0: the two lists most other fetches need ----------
+        # Fetched once and handed on. Each fetch below used to ask for its
+        # own copy: 4x the interfaces and 3x the clients on every poll.
+        interfaces, clients = await asyncio.gather(
+            _bounded(self.client.async_get_interfaces),
+            _bounded(self.client.async_get_clients),
+            return_exceptions=True,
+        )
+        if isinstance(interfaces, BaseException):
+            # Critical anyway (see below); do not wait for the rest first.
+            self._raise_if_credentials_rejected()
+            raise UpdateFailed(
+                f"Critical router fetch failed (interfaces: {interfaces!r})"
+            )
+        # None lets a fetch ask for itself, as before.
+        shared_clients = (
+            None if isinstance(clients, BaseException) or not clients else clients
+        )
+
         # ---------- Stage 1: independent fetches ----------
         (
             system,
             version,
-            interfaces,
-            clients,
             mesh_nodes,
             client_stats,
             host_policies,
@@ -161,17 +216,14 @@ class KeeneticCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ping_check_status,
             crypto_maps,
             dns_proxy,
-            ipsec_diagnostics,
             lte_data_usage,
             lte_sim_slots,
             port_forwards,
         ) = await asyncio.gather(
             _bounded(self.client.async_get_system_info),
             _bounded(self.client.async_get_current_version_info),
-            _bounded(self.client.async_get_interfaces),
-            _bounded(self.client.async_get_clients),
-            _bounded(self.client.async_get_mesh_nodes),
-            _bounded(self.client.async_get_client_stats),
+            _bounded(self.client.async_get_mesh_nodes, shared_clients),
+            _bounded(self.client.async_get_client_stats, shared_clients),
             _bounded(self.client.async_get_host_policies),
             # Sprint 11 (issue #42) — per-host bandwidth limits.
             # Best-effort fetch: routers without the ``traffic-shape``
@@ -180,26 +232,24 @@ class KeeneticCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _bounded(self.client.async_get_traffic_shapes),
             _bounded(self.client.async_get_ndns_info),
             _bounded(self.client.async_get_usb_storage),
-            _bounded(self.client.async_get_all_interface_stats),
+            _bounded(self.client.async_get_all_interface_stats, interfaces),
             _bounded(self.client.async_get_ping_check_status),
             _bounded(self.client.async_get_crypto_maps),
-            # New in Sprint 4 — DNS proxy + IPsec VICI log diagnostics.
-            # Both fetches are best-effort and silent: routers without
-            # DoH support / IPsec component return empty dicts, the
-            # capability cache stops them being polled again, and
-            # absent endpoints must not produce per-tick warnings.
+            # DNS proxy. Best-effort and silent: a router without DoH
+            # support returns an empty dict, the capability cache stops
+            # it being polled again, and an absent endpoint must not
+            # produce per-tick warnings.
             _bounded(self.client.async_get_dns_proxy_status),
-            _bounded(self.client.async_get_ipsec_diagnostics),
             # Sprint 12 (issue #47) — LTE data-usage / monthly quota
             # for cellular WANs. Silent fetch: routers without a
             # cellular interface return {} and never get re-polled
             # once the capability cache fires.
-            _bounded(self.client.async_get_lte_data_usage),
+            _bounded(self.client.async_get_lte_data_usage, interfaces),
             # Sprint 13 (issue #51) — current SIM slot per cellular
             # interface, sourced from the *running config* endpoint
             # (NOT the status one — same field name, different meaning).
             # Silent fetch: routers without an LTE/USB modem return {}.
-            _bounded(self.client.async_get_lte_sim_slots),
+            _bounded(self.client.async_get_lte_sim_slots, interfaces),
             # Port forwarding rules (``ip static``). Served from the
             # client's one-minute cache, so this asks the router about
             # once a minute; firmwares without the endpoint are cached
@@ -228,13 +278,11 @@ class KeeneticCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ping_check_status = _ok("ping_check_status", ping_check_status, {})
         # Silent: routers without DoH or IPsec components return empty.
         dns_proxy = _ok("dns_proxy", dns_proxy, {}, silent=True)
-        ipsec_diagnostics = _ok(
-            "ipsec_diagnostics", ipsec_diagnostics, {}, silent=True
-        )
         # Crypto maps: not every router/firmware has the IPsec component,
         # so this endpoint may be unavailable. Mark the fetch as silent
         # so an absent endpoint doesn't produce a warning on every tick —
         # the api layer already debug-logs the reason.
+        crypto_maps_read = not isinstance(crypto_maps, BaseException)
         crypto_maps = _ok(
             "crypto_maps", crypto_maps, {}, silent=True
         )
@@ -278,8 +326,9 @@ class KeeneticCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             version_available.get("title") or version_available.get("release")
         )
         merged_system["fw-update-sandbox"] = version_available.get("sandbox")
+        # None when the router does not say; then the versions decide.
         merged_system["fw-update-available"] = version_available.get(
-            "update-available", False
+            "update-available"
         )
 
         # Issue #74: sessions of the router's own SSTP VPN server. Asked
@@ -633,6 +682,10 @@ class KeeneticCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if cid:
                 mesh_nodes_by_cid[str(cid)] = n
 
+        # Last, so a log scan runs in the pause before the next poll.
+        if crypto_maps_read:
+            self._schedule_ipsec_diagnostics(bool(crypto_maps))
+
         return {
             "system": merged_system,
             "traffic_stats": traffic_stats,
@@ -669,7 +722,7 @@ class KeeneticCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "mesh_usb": mesh_usb,
             "crypto_maps": crypto_maps,
             "dns_proxy": dns_proxy,
-            "ipsec_diagnostics": ipsec_diagnostics,
+            "ipsec_diagnostics": self._ipsec_diagnostics,
             "new_clients": new_macs,
         }
 

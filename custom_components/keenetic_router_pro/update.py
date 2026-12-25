@@ -20,7 +20,7 @@ from homeassistant.helpers.restore_state import RestoredExtraData
 from .api import KeeneticClient
 from .const import DOMAIN, DATA_CLIENT, DATA_COORDINATOR
 from .coordinator import KeeneticCoordinator
-from .entity import ControllerEntity, MeshEntity
+from .entity import ControllerEntity, MeshEntity, controller_firmware
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -198,16 +198,10 @@ class KeeneticFirmwareUpdate(_KeptSkip, ControllerEntity, UpdateEntity):
             # "unknown": answering with the installed version would make
             # Home Assistant forget an update the user chose to skip.
             return None
-        available = system.get("fw-available") or system.get("release-available")
-        current = system.get("title") or system.get("release")
+        current, available = controller_firmware(system)
 
         # Show update if router reports one available, regardless of channel
-        if (
-            available
-            and current
-            and available != current
-            and system.get("fw-update-available", True)
-        ):
+        if available is not None:
             # HA's UpdateEntity uses AwesomeVersion comparison (latest > installed).
             # When switching channels (e.g. dev→stable), the available version
             # may be numerically lower. Append a suffix to bypass version comparison.
