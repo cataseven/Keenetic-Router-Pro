@@ -19,7 +19,9 @@ An advanced Home Assistant integration for Keenetic routers. Provides mesh netwo
 * Automatic updates on IP address changes
 * **Cross-subnet fallback** *(optional, off by default)* — for devices on isolated sub-networks (guest VLANs, IoT subnets) that Home Assistant can't ping directly, an opt-in toggle uses the router's own view of connected devices instead of ping. Flat-LAN setups see no change.
 > [!IMPORTANT]
-> ⚠️ **If Apple iOS devices are registered with a client name including 'apple', 'iphone' or 'ipad', their ping result is not used. Instead, they follow their status on the router's interface. This is because they go into Deep Sleep mode and stop answering pings even while they are connected to Wi-Fi.**
+> 🍏 **iPhones and iPads** ignore ping while they are in deep sleep, so ping alone would make them jump between home and away. The integration recognises them by 'apple', 'iphone' or 'ipad' in their name on the router or in the host name they report themselves, and asks them over **ARP** instead, which they answer even while asleep. They turn *away* **15 seconds** after they leave the Wi-Fi.
+>
+> This needs Home Assistant on the same network as the phone, and the right to open raw sockets (normal on Home Assistant OS; a Docker container needs `network_mode: host`). Otherwise the router's own "last seen" time is used and *away* takes about 30 to 45 seconds. The tracker's `tracking_method` attribute shows which one is in use: `arp` or `link_state`.
 
 ### 🔗 Mesh Network Management
 
@@ -282,7 +284,7 @@ You don't need to remove and re-add the integration.
 
 | Entity | Description |
 | ------ | ----------- |
-| Firmware Update Available | `on` when a new stable firmware is available |
+| Firmware Update Available | `on` when the router offers a new firmware on the update channel selected on it |
 | VPN Connected (per VPN client) | `on` when the tunnel is actually connected (same rule as the router's web UI) |
 
 #### VPN sensors
@@ -380,7 +382,7 @@ LTE/4G/5G uplinks get the standard WAN entities **plus**:
 | LTE RSSI / RSRP / RSRQ / CINR | Signal quality metrics |
 | LTE Band | Current band |
 | LTE Roaming | Roaming flag (yes/no) |
-| LTE Modem Temperature | Modem temperature (°C) |
+| LTE Modem Temperature | Modem temperature (°C). Quectel modems the router reports none for are asked every 2 minutes (`AT+QTEMP`); the hottest reading is shown |
 | LTE Connection State | Connected / Searching / Registered etc. |
 | LTE APN | Configured APN *(disabled by default)* |
 
