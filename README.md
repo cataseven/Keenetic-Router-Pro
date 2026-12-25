@@ -19,9 +19,9 @@ An advanced Home Assistant integration for Keenetic routers. Provides mesh netwo
 * Automatic updates on IP address changes
 * **Cross-subnet fallback** *(optional, off by default)* — for devices on isolated sub-networks (guest VLANs, IoT subnets) that Home Assistant can't ping directly, an opt-in toggle uses the router's own view of connected devices instead of ping. Flat-LAN setups see no change.
 > [!IMPORTANT]
-> 🍏 **iPhones and iPads** ignore ping while they are in deep sleep, so ping alone would make them jump between home and away. The integration recognises them by 'apple', 'iphone' or 'ipad' in their name on the router or in the host name they report themselves, and asks them over **ARP** instead, which they answer even while asleep. They turn *away* **15 seconds** after they leave the Wi-Fi.
+> 🍏 **iPhones and iPads** ignore ping while they are in deep sleep, so ping alone would make them jump between home and away. The integration recognises them by 'apple', 'iphone' or 'ipad' in their name on the router or in the host name they report themselves. They turn *away* **about 30 seconds** after they leave the Wi-Fi. It cannot be faster: a sleeping iPhone stays silent for up to 25 seconds, and until then nobody can tell whether it is asleep or gone.
 >
-> This needs Home Assistant on the same network as the phone, and the right to open raw sockets (normal on Home Assistant OS; a Docker container needs `network_mode: host`). Otherwise the router's own "last seen" time is used and *away* takes about 30 to 45 seconds. The tracker's `tracking_method` attribute shows which one is in use: `arp` or `link_state`.
+> A sign of life is an answer to ping or **ARP**, or the router having seen the phone. ARP makes the return *home* quicker. It needs Home Assistant on the same network as the phone and the right to open raw sockets (normal on Home Assistant OS; a Docker container needs `network_mode: host`). The tracker's `tracking_method` attribute shows `arp` when it works, otherwise `link_state`.
 
 ### 🔗 Mesh Network Management
 
