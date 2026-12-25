@@ -16,7 +16,7 @@ from homeassistant.components.sensor import SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 
-from ..const import FAST_SCAN_INTERVAL
+from ..const import IPSEC_DIAGNOSTIC_INTERVAL
 from ..coordinator import KeeneticCoordinator
 from ..entity import ControllerEntity
 
@@ -24,7 +24,7 @@ from ..entity import ControllerEntity
 # Display the configured polling cadence in the entity attributes so
 # users can correlate counts with real-world rates ("3 OOMs in the
 # last 5 minutes" vs "3 OOMs in the last week").
-_IPSEC_DIAGNOSTIC_INTERVAL_SECONDS = FAST_SCAN_INTERVAL * 30
+_IPSEC_DIAGNOSTIC_INTERVAL_SECONDS = IPSEC_DIAGNOSTIC_INTERVAL
 
 
 class KeeneticIpsecViciStatusSensor(ControllerEntity, SensorEntity):
