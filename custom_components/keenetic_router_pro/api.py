@@ -4449,6 +4449,7 @@ class KeeneticClient:
         disconnected = 0
         per_ap: Dict[str, int] = {}
         extenders: List[Dict[str, Any]] = []
+        connected_devices: list[dict[str, str]] = []
 
         for client in clients:
             system_mode = str(client.get("system-mode") or "").lower()
@@ -4489,6 +4490,9 @@ class KeeneticClient:
 
             if is_active:
                 connected += 1
+                ip = str(client.get("ip") or "").strip()
+                name = client.get("name") or client.get("hostname") or ip or client.get("mac") or ""
+                connected_devices.append({"name": " ".join(str(name).split()), "ip": ip})
             else:
                 disconnected += 1
 
@@ -4507,6 +4511,9 @@ class KeeneticClient:
 
         return {
             "connected": connected,
+            "connected_devices": sorted(
+                connected_devices, key=lambda device: (device["name"].casefold(), device["ip"])
+            ),
             "disconnected": disconnected,
             "total": connected + disconnected,
             "per_ap": per_ap,

@@ -14,6 +14,7 @@ from ..entity import ControllerEntity
 class KeeneticConnectedClientsSensor(ControllerEntity, SensorEntity):
     """Connected clients count sensor."""
     _attr_has_entity_name = True
+    _unrecorded_attributes = frozenset({"connected_devices"})
     _attr_translation_key = "connected_clients"
     _attr_icon = "mdi:devices"
     _attr_state_class = SensorStateClass.TOTAL
@@ -36,6 +37,7 @@ class KeeneticConnectedClientsSensor(ControllerEntity, SensorEntity):
         stats = self.coordinator.data.get("client_stats", {})
         return {
             "total": stats.get("total", 0),
+            "connected_devices": stats.get("connected_devices", []),
             "per_ap": stats.get("per_ap", {}),
         }
 

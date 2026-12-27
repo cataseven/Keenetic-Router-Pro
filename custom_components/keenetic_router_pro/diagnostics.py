@@ -74,6 +74,7 @@ TO_REDACT: set[str] = {
     "proof",
     "signature",
     # Network identifiers
+    "connected_devices",
     "ip",
     "ip_address",
     "ipv4",

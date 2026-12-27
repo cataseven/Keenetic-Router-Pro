@@ -255,7 +255,7 @@ You don't need to remove and re-add the integration.
 | CPU Load | CPU usage percentage | — |
 | Memory Usage | RAM usage percentage (clamped 0–100) | — |
 | Uptime | System uptime (TOTAL_INCREASING, plays well with statistics) | — |
-| Connected Clients | Number of active clients | — |
+| Total Connected Clients | Number of active clients across the network. The `connected_devices` attribute lists their names and IP addresses. | — |
 | Disconnected Clients | Number of inactive clients | — |
 | Extender Count | Number of detected mesh nodes | — |
 | Active Connections | NAT connection tracking | — |
@@ -271,6 +271,28 @@ You don't need to remove and re-add the integration.
 | DNS Proxy Status / Errors | DoH/DoT proxy health *(when supported)* | Diagnostic |
 | IPsec VICI Status | IPsec daemon state *(when supported)* | Diagnostic |
 | IPsec VICI Out-of-Memory | IPsec OOM alarm *(when supported)* | Diagnostic |
+
+**Show connected devices on a dashboard**
+
+The `connected_devices` attribute includes all clients counted by **Total Connected Clients**, even if you haven't set up trackers for them. Each entry has a `name` and an `ip` (empty if unknown). The name falls back to the hostname, IP address or MAC address. The list is excluded from Recorder history and redacted in diagnostics.
+
+Add a Markdown card and replace the example entity ID with your router's **Total Connected Clients** sensor:
+
+```yaml
+type: markdown
+title: Connected devices
+content: |
+  {% set sensor = 'sensor.keenetic_router_total_connected_clients' %}
+  {% if not has_value(sensor) %}
+  Router data unavailable.
+  {% else %}
+  {% for device in state_attr(sensor, 'connected_devices') or [] %}
+  - {{ device.name | e }} ({{ device.ip or 'IP unknown' }})
+  {% else %}
+  No connected devices.
+  {% endfor %}
+  {% endif %}
+```
 
 #### Images
 
